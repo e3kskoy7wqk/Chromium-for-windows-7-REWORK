@@ -1,4 +1,4 @@
-# <img width="64" src="product_logo_256.png" alt="Logo" /> Chromium for windows 7 <img width="64" src="xp_flag.png" alt="Logo" />
+# <img width="64" src="product_logo_256.png" alt="Logo" /> Chromium for Windows 7 <img width="64" src="xp_flag.png" alt="Logo" />
 
 Chromium is an open-source browser project that aims to build a safer, faster,
 and more stable way for all users to experience the web.
