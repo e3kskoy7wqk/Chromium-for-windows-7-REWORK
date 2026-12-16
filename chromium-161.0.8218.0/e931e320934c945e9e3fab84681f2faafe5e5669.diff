@@ -1,0 +1,51 @@
+diff --git a/base/time/time_win.cc b/base/time/time_win.cc
+index 29c1e1a5ff5f8..ff93cc0f36156 100644
+--- a/base/time/time_win.cc
++++ b/base/time/time_win.cc
+@@ -795,12 +852,45 @@ struct TSCSample {
+   ProcessorId processor;
+ };
+ 
++static DWORD rtThreadGetCurrentProcessorNumber(void)
++{
++    static bool           fInitialized = false;
++    static DWORD (WINAPI *pfnGetCurrentProcessorNumber)(void) = NULL;
++    if (!fInitialized)
++    {
++        HMODULE hmodKernel32 = GetModuleHandleW(L"kernel32.dll");
++        if (hmodKernel32)
++            pfnGetCurrentProcessorNumber = (DWORD (WINAPI*)(void))GetProcAddress(hmodKernel32, "GetCurrentProcessorNumber");
++        fInitialized = true;
++    }
++    if (pfnGetCurrentProcessorNumber)
++        return pfnGetCurrentProcessorNumber();
++    DWORD_PTR xBX;
++    __asm
++    {
++        mov     eax, 1
++        cpuid
++        mov     [xBX], ebx
++    }
++    return (DWORD)(xBX);
++}
+ ProcessorId GetCurrentProcessorId(TSCCalibrationClock* clock) {
+   if (clock) {
+     return clock->GetProcessor();
+   }
+   PROCESSOR_NUMBER proc_num = {};
+-  ::GetCurrentProcessorNumberEx(&proc_num);
++    // A pointer to a kernel32 function that exists only on versions of windows that are 6100 and higher.
++    typedef VOID (WINAPI *PFnGetCurrentProcessorNumberEx)(PPROCESSOR_NUMBER);
++
++    HMODULE hmodKernel32 = GetModuleHandleW(L"kernel32.dll");
++
++    PFnGetCurrentProcessorNumberEx pfnFunction = (PFnGetCurrentProcessorNumberEx)GetProcAddress(hmodKernel32,
++                                                                                                "GetCurrentProcessorNumberEx");
++    if (pfnFunction == NULL)
++    {
++        return {.group = 0, .number = static_cast<uint8_t>(rtThreadGetCurrentProcessorNumber())};
++    }
++  pfnFunction(&proc_num);
+   return {.group = proc_num.Group, .number = proc_num.Number};
+ }
+ 

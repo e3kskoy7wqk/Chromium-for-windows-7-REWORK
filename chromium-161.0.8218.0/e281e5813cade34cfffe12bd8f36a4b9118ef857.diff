@@ -1,0 +1,36 @@
+diff --git a/base/process/process_handle_win.cc b/base/process/process_handle_win.cc
+index 5bf24d923ae00..6680d4ec6e2fa 100644
+--- a/base/process/process_handle_win.cc
++++ b/base/process/process_handle_win.cc
+@@ -60,11 +60,21 @@ ProcessId GetParentProcessId(ProcessHandle process) {
+ }
+ 
+ FilePath GetProcessExecutablePath(ProcessHandle process) {
++typedef BOOL(WINAPI * QUERYFULLPROCESSIMAGENAMEW)(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeName, PDWORD lpdwSize);
++    static QUERYFULLPROCESSIMAGENAMEW pQueryFullProcessImageNameW = NULL;
++
++            HMODULE hKernel = LoadLibraryW( L"kernel32" );
++
++            if( !pQueryFullProcessImageNameW )
++                pQueryFullProcessImageNameW = (QUERYFULLPROCESSIMAGENAMEW)GetProcAddress( hKernel, "QueryFullProcessImageNameW" );
++            if( !pQueryFullProcessImageNameW )
++                return FilePath();
++
+   // On failure, restore the last error after destroying `path`.
+   std::optional<ScopedClearLastError> preserve_error;
+   DWORD path_length = MAX_PATH;
+   auto path = HeapArray<wchar_t>::Uninit(path_length);
+-  if (!::QueryFullProcessImageNameW(process, 0, path.data(), &path_length)) {
++  if (!pQueryFullProcessImageNameW(process, 0, path.data(), &path_length)) {
+     if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+       preserve_error.emplace();
+       return FilePath();
+@@ -71,7 +79,7 @@ FilePath GetProcessExecutablePath(ProcessHandle process) {
+     // https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation
+     path_length = UNICODE_STRING_MAX_CHARS + 1;
+     path = HeapArray<wchar_t>::Uninit(path_length);
+-    if (!::QueryFullProcessImageNameW(process, 0, path.data(), &path_length)) {
++    if (!pQueryFullProcessImageNameW(process, 0, path.data(), &path_length)) {
+       preserve_error.emplace();
+       return FilePath();
+     }

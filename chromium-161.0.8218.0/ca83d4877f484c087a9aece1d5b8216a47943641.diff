@@ -1,0 +1,181 @@
+diff --git a/content/browser/gpu/gpu_data_manager_impl_private.cc b/content/browser/gpu/gpu_data_manager_impl_private.cc
+index 49da128..1de2a70 100644
+--- a/content/browser/gpu/gpu_data_manager_impl_private.cc
++++ b/content/browser/gpu/gpu_data_manager_impl_private.cc
+@@ -1274,16 +1274,14 @@ void GpuDataManagerImplPrivate::AppendGpuCommandLine(
+     case gpu::GpuMode::HARDWARE_VULKAN:
+       use_gl = browser_command_line->GetSwitchValueASCII(switches::kUseGL);
+       break;
+-    case gpu::GpuMode::SOFTWARE_GL:
+-      // On Fuchsia, always force software GL
+-#if !BUILDFLAG(IS_FUCHSIA)
+-      if (!gl::HasRequestedSoftwareGLImplementationFromCommandLine(
+-              command_line))
+-#endif  // BUILDFLAG(IS_FUCHSIA)
+-      {
+-        gl::SetSoftwareWebGLCommandLineSwitches(command_line);
+-      }
+-      break;
++    case gpu::GpuMode::SOFTWARE_GL: {
++      bool legacy_software_gl = true;
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++      // This setting makes WebGL run on SwANGLE instead of SwiftShader GL.
++      legacy_software_gl = false;
++#endif
++      gl::SetSoftwareWebGLCommandLineSwitches(command_line, legacy_software_gl);
++    } break;
+     default:
+       use_gl = gl::kGLImplementationDisabledName;
+   }
+diff --git a/content/web_test/browser/web_test_browser_main_runner.cc b/content/web_test/browser/web_test_browser_main_runner.cc
+index 0117941..0db09e0 100644
+--- a/content/web_test/browser/web_test_browser_main_runner.cc
++++ b/content/web_test/browser/web_test_browser_main_runner.cc
+@@ -212,9 +212,9 @@ void WebTestBrowserMainRunner::Initialize() {
+     // only default to a software GL if the flag isn't already specified.
+     if (!command_line.HasSwitch(switches::kUseGpuInTests) &&
+         !command_line.HasSwitch(switches::kUseGL)) {
+-      gl::SetGLImplementationCommandLineSwitches(
+-          gl::GLImplementationParts(gl::ANGLEImplementation::kSwiftShader),
+-          &command_line);
++    // This setting makes web tests run on SwANGLE instead of SwiftShader GL.
++    bool legacy_software_gl = false;
++    gl::SetSoftwareGLCommandLineSwitches(&command_line, legacy_software_gl);
+     }
+   }
+   command_line.AppendSwitchASCII(switches::kTouchEventFeatureDetection,
+diff --git a/gpu/config/gpu_util.cc b/gpu/config/gpu_util.cc
+index ced9556..c57b236 100644
+--- a/gpu/config/gpu_util.cc
++++ b/gpu/config/gpu_util.cc
+@@ -996,7 +996,12 @@ bool EnableSwiftShaderIfNeeded(base::CommandLine* command_line,
+     return false;
+   }
+   if (NeedsSoftwareGLFallback(gpu_feature_info)) {
+-    gl::SetSoftwareWebGLCommandLineSwitches(command_line);
++    bool legacy_software_gl = true;
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++    // This setting makes WebGL run on SwANGLE instead of SwiftShader GL.
++    legacy_software_gl = false;
++#endif
++    gl::SetSoftwareWebGLCommandLineSwitches(command_line, legacy_software_gl);
+     return true;
+   }
+   return false;
+diff --git a/ui/gl/gl_implementation.cc b/ui/gl/gl_implementation.cc
+index 1195a8a..57877e5 100644
+--- a/ui/gl/gl_implementation.cc
++++ b/ui/gl/gl_implementation.cc
+@@ -305,45 +305,58 @@ void SetGLImplementationCommandLineSwitches(
+       switches::kUseANGLE, gl::GetGLImplementationANGLEName(implementation));
+ }
+ 
+-void SetSoftwareGLCommandLineSwitches(base::CommandLine* command_line) {
+-  GLImplementationParts implementation =
+-      GetSoftwareGLImplementation(command_line);
+-  SetGLImplementationCommandLineSwitches(implementation, command_line);
+-}
+-
+-void SetSoftwareWebGLCommandLineSwitches(base::CommandLine* command_line) {
+-  // Avoid duplicating the GL implementation switches. Multiples are not
+-  // handled.
+-  command_line->RemoveSwitch(switches::kUseGL);
+-  command_line->RemoveSwitch(switches::kUseANGLE);
+-
+-  // Software WebGL switch appending logic:
+-  // 1. If SwiftShader is allowed (via policy or command line), use SwiftShader.
+-  // 2. If WARP is allowed (via policy), use D3D11 WARP for better compatibility
+-  //    on Windows.
+-  // 3. Otherwise, use SwiftShader implementation.
+-  if (features::IsSwiftShaderAllowed(command_line)) {
+-    command_line->AppendSwitchASCII(switches::kUseGL,
+-                                    kGLImplementationANGLEName);
++void SetSoftwareGLCommandLineSwitches(base::CommandLine* command_line,
++                                      bool legacy_software_gl) {
++  if (legacy_software_gl) {
+     command_line->AppendSwitchASCII(
+-        switches::kUseANGLE, kANGLEImplementationSwiftShaderForWebGLName);
+-    return;
++        switches::kUseGL,
++        gl::GetGLImplementationGLName(gl::GetLegacySoftwareGLImplementation()));
++  } else {
++    GLImplementationParts implementation =
++        GetSoftwareGLImplementation(command_line);
++    SetGLImplementationCommandLineSwitches(implementation, command_line);
+   }
++}
+ 
+-  if (features::IsWARPAllowed(command_line)) {
++void SetSoftwareWebGLCommandLineSwitches(base::CommandLine* command_line,
++                                         bool legacy_software_gl) {
++  if (legacy_software_gl) {
+     command_line->AppendSwitchASCII(switches::kUseGL,
+-                                    kGLImplementationANGLEName);
++                                    kGLImplementationSwiftShaderForWebGLName);
++  } else {
++    // Avoid duplicating the GL implementation switches. Multiples are not
++    // handled.
++    command_line->RemoveSwitch(switches::kUseGL);
++    command_line->RemoveSwitch(switches::kUseANGLE);
++
++    // Software WebGL switch appending logic:
++    // 1. If SwiftShader is allowed (via policy or command line), use SwiftShader.
++    // 2. If WARP is allowed (via policy), use D3D11 WARP for better compatibility
++    //    on Windows.
++    // 3. Otherwise, use SwiftShader implementation.
++    if (features::IsSwiftShaderAllowed(command_line)) {
++      command_line->AppendSwitchASCII(switches::kUseGL,
++                                      kGLImplementationANGLEName);
++      command_line->AppendSwitchASCII(
++          switches::kUseANGLE, kANGLEImplementationSwiftShaderForWebGLName);
++      return;
++    }
++
++    if (features::IsWARPAllowed(command_line)) {
++      command_line->AppendSwitchASCII(switches::kUseGL,
++                                      kGLImplementationANGLEName);
++      command_line->AppendSwitchASCII(switches::kUseANGLE,
++                                      kANGLEImplementationD3D11WarpForWebGLName);
++      return;
++    }
++
++    // TODO(crbug.com/40277080): Return kANGLEImplementationNoneName in the
++    // fallback case and handle all tests relies on fallback to SwiftShader
++    // behaviour.
++    command_line->AppendSwitchASCII(switches::kUseGL, kGLImplementationANGLEName);
+     command_line->AppendSwitchASCII(switches::kUseANGLE,
+-                                    kANGLEImplementationD3D11WarpForWebGLName);
+-    return;
++                                    kANGLEImplementationSwiftShaderForWebGLName);
+   }
+-
+-  // TODO(crbug.com/40277080): Return kANGLEImplementationNoneName in the
+-  // fallback case and handle all tests relies on fallback to SwiftShader
+-  // behaviour.
+-  command_line->AppendSwitchASCII(switches::kUseGL, kGLImplementationANGLEName);
+-  command_line->AppendSwitchASCII(switches::kUseANGLE,
+-                                  kANGLEImplementationSwiftShaderForWebGLName);
+ }
+ 
+ GL_EXPORT bool HasRequestedSoftwareGLImplementationFromCommandLine(
+diff --git a/ui/gl/gl_implementation.h b/ui/gl/gl_implementation.h
+index 408b167..2f14a58 100644
+--- a/ui/gl/gl_implementation.h
++++ b/ui/gl/gl_implementation.h
+@@ -170,12 +170,13 @@ GL_EXPORT void SetGLImplementationCommandLineSwitches(
+     base::CommandLine* command_line);
+ 
+ // Set the software GL implementation on the provided command line
+-GL_EXPORT void SetSoftwareGLCommandLineSwitches(
+-    base::CommandLine* command_line);
++GL_EXPORT void SetSoftwareGLCommandLineSwitches(base::CommandLine* command_line,
++                                                bool legacy_software_gl);
+ 
+ // Set the software WebGL implementation on the provided command line
+ GL_EXPORT void SetSoftwareWebGLCommandLineSwitches(
+-    base::CommandLine* command_line);
++    base::CommandLine* command_line,
++    bool legacy_software_gl);
+ 
+ // Check if there is a requested software GL implementation in the command line
+ // arguments. Used to avoid requesting multiple times or overriding specific

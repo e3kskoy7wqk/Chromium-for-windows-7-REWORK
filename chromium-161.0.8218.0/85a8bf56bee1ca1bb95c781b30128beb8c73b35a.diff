@@ -1,0 +1,961 @@
+diff --git a/chrome/browser/themes/theme_helper_win.cc b/chrome/browser/themes/theme_helper_win.cc
+index c78bb18..dd56e57 100644
+--- a/chrome/browser/themes/theme_helper_win.cc
++++ b/chrome/browser/themes/theme_helper_win.cc
+@@ -8,6 +8,8 @@
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/win/mica_titlebar.h"
+ #include "chrome/grit/theme_resources.h"
++#include "skia/ext/skia_utils_win.h"
++#include "ui/base/win/shell.h"
+ 
+ int ThemeHelperWin::GetDefaultDisplayProperty(int id) const {
+   if (id == ThemeProperties::SHOULD_FILL_BACKGROUND_TAB_COLOR) {
+@@ -19,5 +21,5 @@ int ThemeHelperWin::GetDefaultDisplayProperty(int id) const {
+ 
+ bool ThemeHelperWin::ShouldUseNativeFrame(
+     const CustomThemeSupplier* theme_supplier) const {
+-  return true;
++  return ui::win::IsAeroGlassEnabled();
+ }
+diff --git a/chrome/browser/ui/color/win/native_chrome_color_mixer_win.cc b/chrome/browser/ui/color/win/native_chrome_color_mixer_win.cc
+index 1b175c1..5dbb6ef 100644
+--- a/chrome/browser/ui/color/win/native_chrome_color_mixer_win.cc
++++ b/chrome/browser/ui/color/win/native_chrome_color_mixer_win.cc
+@@ -16,6 +16,8 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/win/mica_titlebar.h"
+ #include "chrome/grit/theme_resources.h"
++#include "chrome/browser/themes/browser_theme_pack.h"
++#include "ui/base/win/shell.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_mixer.h"
+@@ -279,6 +281,7 @@ void AddNativeHighContrastColors(ui::ColorMixer& mixer) {
+ 
+ void AddNativeNonHighContrastColors(ui::ColorMixer& mixer,
+                                     const ui::ColorProviderKey& key) {
++  if ((base::win::GetVersion() >= base::win::Version::WIN10 || !( BrowserThemePack::IsPersistentImageID(IDR_THEME_FRAME) && key.custom_theme && key.custom_theme->HasCustomImage(IDR_THEME_FRAME))) && ui::win::IsAeroGlassEnabled()) {
+   // Set frame colors appropriately.
+   //
+   // Instead of simply setting the frame colors directly, this sets the
+@@ -316,6 +319,12 @@ void AddNativeNonHighContrastColors(ui::ColorMixer& mixer,
+     mixer[kColorNewTabButtonInkDropFrameInactive] =
+         ui::GetColorWithMaxContrast(ui::kColorFrameInactive);
+   }
++  } else {
++    if (auto color = GetThemeColor(key, ThemeProperties::COLOR_FRAME_ACTIVE))
++      mixer[ui::kColorFrameActive] = {color.value()};
++    if (auto color = GetThemeColor(key, ThemeProperties::COLOR_FRAME_INACTIVE))
++      mixer[ui::kColorFrameInactive] = {color.value()};
++  }
+ }
+ 
+ }  // namespace
+diff --git a/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.cc b/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.cc
+index 3b5ee56..2ec1136 100644
+--- a/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.cc
++++ b/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.cc
+@@ -24,9 +24,11 @@
+ #include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
+ #include "ui/views/win/hwnd_util.h"
+ 
+-ChromeNativeAppWindowViewsWin::ChromeNativeAppWindowViewsWin() = default;
++ChromeNativeAppWindowViewsWin::ChromeNativeAppWindowViewsWin()
++    : frame_view_(nullptr), is_translucent_(false) {}
+ 
+-ChromeNativeAppWindowViewsWin::~ChromeNativeAppWindowViewsWin() = default;
++ChromeNativeAppWindowViewsWin::~ChromeNativeAppWindowViewsWin() {
++}
+ 
+ HWND ChromeNativeAppWindowViewsWin::GetNativeAppWindowHWND() const {
+   return views::HWNDForWidget(widget()->GetTopLevelWidget());
+@@ -80,9 +82,14 @@ void ChromeNativeAppWindowViewsWin::InitializeDefaultWindow(
+ 
+ std::unique_ptr<views::FrameView>
+ ChromeNativeAppWindowViewsWin::CreateStandardDesktopAppFrame() {
+-  auto frame_view = std::make_unique<AppWindowFrameViewWin>(widget());
+-  frame_view_ = frame_view.get();
+-  return frame_view;
++  if (ui::win::IsAeroGlassEnabled()) {
++    auto frame_view =
++        std::make_unique<AppWindowFrameViewWin>(widget());
++    frame_view_ = frame_view.get();
++    return frame_view;
++  }
++  frame_view_ = nullptr;
++  return ChromeNativeAppWindowViewsAura::CreateStandardDesktopAppFrame();
+ }
+ 
+ bool ChromeNativeAppWindowViewsWin::CanMinimize() const {
+diff --git a/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.h b/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.h
+index b0070e5..a677e62 100644
+--- a/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.h
++++ b/chrome/browser/ui/views/apps/chrome_native_app_window_views_win.h
+@@ -46,16 +46,17 @@ class ChromeNativeAppWindowViewsWin : public ChromeNativeAppWindowViewsAura {
+   // Overridden from views::WidgetDelegate:
+   bool CanMinimize() const override;
+ 
+-  // Populated if there is a standard desktop app frame, which provides special
+-  // information to the native widget implementation. This will be NULL if the
+-  // frame is a non-standard app frame created by CreateNonStandardAppFrame.
+-  raw_ptr<AppWindowFrameViewWin> frame_view_ = nullptr;
++  // Populated if there is a glass frame, which provides special information
++  // to the native widget implementation. This will be NULL if there is no
++  // glass frame. Note, this can change from NULL to non-NULL and back again
++  // throughout the life of a window, e.g. if DWM is enabled and disabled.
++  raw_ptr<AppWindowFrameViewWin> frame_view_;
+ 
+   // The Windows Application User Model ID identifying the app.
+   std::wstring app_model_id_;
+ 
+   // Whether the InitParams indicated that this window should be translucent.
+-  bool is_translucent_ = false;
++  bool is_translucent_;
+ 
+   base::WeakPtrFactory<ChromeNativeAppWindowViewsWin> weak_ptr_factory_{this};
+ };
+diff --git a/chrome/browser/ui/views/chrome_views_delegate_win.cc b/chrome/browser/ui/views/chrome_views_delegate_win.cc
+index e2b25e4..43bff59 100644
+--- a/chrome/browser/ui/views/chrome_views_delegate_win.cc
++++ b/chrome/browser/ui/views/chrome_views_delegate_win.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/win/app_icon.h"
+ #include "components/keep_alive_registry/scoped_keep_alive.h"
+ #include "ui/views/widget/widget_delegate.h"
++#include "ui/base/win/shell.h"
+ 
+ namespace {
+ 
+@@ -142,10 +143,20 @@ views::NativeWidget* ChromeViewsDelegate::CreateNativeWidget(
+     // TODO: This may no longer be needed if we get proper elevation-based
+     // shadows on toplevel windows. See https://crbug.com/40574410.
+     native_widget_type = NativeWidgetType::kNativeWidgetAura;
++  } else if (!ui::win::IsAeroGlassEnabled()) {
++    // If we don't have composition (either because Glass is not enabled or
++    // because it was disabled at the command line), anything that requires
++    // transparency will be broken with a toplevel window, so force the use of
++    // a non toplevel window.
++    if (params->opacity ==
++            views::Widget::InitParams::WindowOpacity::kTranslucent &&
++        !params->force_software_compositing)
++      native_widget_type = NativeWidgetType::kNativeWidgetAura;
+   } else {
+-    // Otherwise, we can use a toplevel window (they get blended via
+-    // WS_EX_COMPOSITED, which allows for animation effects, and for exceeding
+-    // the bounds of the parent window).
++    // If we're on Vista+ with composition enabled, then we can use toplevel
++    // windows for most things (they get blended via WS_EX_COMPOSITED, which
++    // allows for animation effects, but also exceeding the bounds of the parent
++    // window).
+     if (params->parent &&
+         params->type != views::Widget::InitParams::TYPE_CONTROL &&
+         params->type != views::Widget::InitParams::TYPE_WINDOW) {
+diff --git a/chrome/browser/ui/views/frame/minimize_button_metrics_win.cc b/chrome/browser/ui/views/frame/minimize_button_metrics_win.cc
+index cb811ba..841b4ea 100644
+--- a/chrome/browser/ui/views/frame/minimize_button_metrics_win.cc
++++ b/chrome/browser/ui/views/frame/minimize_button_metrics_win.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/check.h"
+ #include "base/i18n/rtl.h"
++#include "ui/base/win/shell.h"
+ #include "ui/display/win/screen_win.h"
+ #include "ui/gfx/geometry/point.h"
+ 
+@@ -141,7 +142,8 @@ int MinimizeButtonMetrics::GetMinimizeButtonOffsetX() const {
+   // WM_NCACTIVATE (maybe it returns classic values?). In an attempt to return a
+   // consistant value we cache the last value across instances and use it until
+   // we get the activate.
+-  if (was_activated_ || cached_minimize_button_x_delta_ == 0) {
++  if (was_activated_ || !ui::win::IsAeroGlassEnabled() ||
++      cached_minimize_button_x_delta_ == 0) {
+     CalculateAndCacheMinimizeButtonOffsetX();
+   }
+ 
+diff --git a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
+index 1aabd68..471558a 100644
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
+@@ -50,6 +50,10 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ namespace {
+ 
+ // Maximum number of lines that a title label occupies.
+@@ -59,6 +63,14 @@ constexpr int kTitleDomainSpacing = 4;
+ // Margins space surrounding the text (title and domain) in the hover card.
+ constexpr auto kTextMargins = gfx::Insets::VH(12, 12);
+ 
++bool CustomShadowsSupported() {
++#if BUILDFLAG(IS_WIN)
++  return ui::win::IsAeroGlassEnabled();
++#else
++  return true;
++#endif
++}
++
+ // Border spacing for the tab group header hovercard.
+ constexpr auto kGroupHovercardBorderMargins = gfx::Insets::VH(6, 12);
+ // Margins space surrounding each text element for the tab group header
+@@ -393,7 +405,7 @@ class TabHoverCardBubbleView::TabCardView : public views::View {
+           AddChildView(std::make_unique<ThumbnailView>(bubble_view_));
+       thumbnail_view_->SetAnimationEnabled(
+           bubble_view_->bubble_params().use_animation);
+-      thumbnail_view_->SetRoundedCorners(true, bubble_view_->corner_radius());
++      thumbnail_view_->SetRoundedCorners(true, bubble_view_->corner_radius().value_or(0));
+     }
+ 
+     footer_view_ = AddChildView(std::make_unique<FooterView>());
+@@ -517,7 +529,7 @@ class TabHoverCardBubbleView::TabCardView : public views::View {
+     if (thumbnail_view_) {
+       // We only clip the corners of the fade image when there isn't a footer.
+       thumbnail_view_->SetRoundedCorners(!show_footer,
+-                                         bubble_view_->corner_radius());
++                                         bubble_view_->corner_radius().value_or(0));
+     }
+   }
+ 
+@@ -648,6 +660,10 @@ TabHoverCardBubbleView::TabHoverCardBubbleView(
+                                views::BubbleBorder::STANDARD_SHADOW),
+       tab_style_(TabStyle::Get()),
+       bubble_params_(params) {
++  if (CustomShadowsSupported()) {
++    corner_radius_ = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
++        views::Emphasis::kHigh);
++  }
+   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+ 
+   // Remove the accessible role so that hover cards are not read when they
+@@ -657,7 +673,8 @@ TabHoverCardBubbleView::TabHoverCardBubbleView(
+   // We'll do all of our own layout inside the bubble, so no need to inset this
+   // view inside the client view.
+   set_margins(gfx::Insets());
+-  set_corner_radius(corner_radius_);
++  if (using_rounded_corners())
++    set_corner_radius(corner_radius_.value());
+ 
+   // Set so that when hovering over a tab in a inactive window that window will
+   // not become active. Setting this to false creates the need to explicitly
+@@ -822,6 +839,17 @@ gfx::Size TabHoverCardBubbleView::CalculatePreferredSize(
+   return preferred_size;
+ }
+ 
++void TabHoverCardBubbleView::OnThemeChanged() {
++  BubbleDialogDelegateView::OnThemeChanged();
++
++  // Bubble closes if the theme changes to the point where the border has to be
++  // regenerated. See crbug.com/1140256
++  if (using_rounded_corners() != CustomShadowsSupported()) {
++    GetWidget()->Close();
++    return;
++  }
++}
++
+ // While the hover card is sliding, we do not want it to reposition itself
+ // according to the anchor view that it is observing. It is usually
+ // undergoing slide or fade animations. When in the middle of those
+diff --git a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h
+index ffbb90e..b6edc0c 100644
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h
+@@ -110,15 +110,18 @@ class TabHoverCardBubbleView : public views::BubbleDialogDelegateView {
+   void AddedToWidget() override;
+ 
+   const InitParams& bubble_params() { return bubble_params_; }
+-  int corner_radius() { return corner_radius_; }
++  std::optional<int> corner_radius() { return corner_radius_; }
+ 
+  private:
+   class TabCardView;
+   class GroupCardView;
+ 
++  bool using_rounded_corners() const { return corner_radius_.has_value(); }
++
+   // views::BubbleDialogDelegateView:
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
++  void OnThemeChanged() override;
+ 
+   // BubbleDialogDelegate:
+   void OnAnchorBoundsChanged() override;
+@@ -130,8 +133,7 @@ class TabHoverCardBubbleView : public views::BubbleDialogDelegateView {
+   raw_ptr<GroupCardView> group_card_view_ = nullptr;
+   const raw_ptr<const TabStyle> tab_style_;
+   const InitParams bubble_params_;
+-  int corner_radius_ = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
+-      views::Emphasis::kHigh);
++  std::optional<int> corner_radius_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_TABS_HOVERCARD_TAB_HOVER_CARD_BUBBLE_VIEW_H_
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc b/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc
+index 8c43012..6655574 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc
+@@ -26,6 +26,10 @@
+ #include "ui/views/style/typography.h"
+ #include "ui/views/view_class_properties.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ namespace {
+ 
+ // Hover card fixed width. Toolbar actions are not visible when window is too
+@@ -41,6 +45,14 @@ constexpr int kVerticalMargin = 12;
+ // Maximum number of lines that a label occupies.
+ constexpr int kHoverCardLabelMaxLines = 3;
+ 
++bool CustomShadowsSupported() {
++#if BUILDFLAG(IS_WIN)
++  return ui::win::IsAeroGlassEnabled();
++#else
++  return true;
++#endif
++}
++
+ }  // namespace
+ 
+ ToolbarActionHoverCardBubbleView::ToolbarActionHoverCardBubbleView(
+@@ -88,8 +100,10 @@ ToolbarActionHoverCardBubbleView::ToolbarActionHoverCardBubbleView(
+   layout->SetCrossAxisAlignment(views::LayoutAlignment::kStretch);
+   layout->SetCollapseMargins(true);
+ 
+-  corner_radius_ = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
+-      views::Emphasis::kHigh);
++  if (CustomShadowsSupported()) {
++    corner_radius_ = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
++        views::Emphasis::kHigh);
++  }
+ 
+   // Set up content.
+   auto create_label = [](int context, int text_style,
+@@ -263,7 +277,7 @@ void ToolbarActionHoverCardBubbleView::OnThemeChanged() {
+ 
+   // Bubble closes if the theme changes to the point where the border has to be
+   // regenerated. See crbug.com/1140256
+-  if (!using_rounded_corners()) {
++  if (using_rounded_corners() != CustomShadowsSupported()) {
+     GetWidget()->Close();
+     return;
+   }
+diff --git a/ui/base/ui_base_switches.h b/ui/base/ui_base_switches.h
+index 40b4f8b..7be417f 100644
+--- a/ui/base/ui_base_switches.h
++++ b/ui/base/ui_base_switches.h
+@@ -50,6 +50,9 @@ inline constexpr char kQtVersionFlag[] = "qt-version";
+ inline constexpr char kDisableGtkIme[] = "disable-gtk-ime";
+ #endif
+ 
++// Disables use of DWM composition for top level windows.
++inline constexpr char kDisableDwmComposition[] = "disable-dwm-composition";
++
+ // Treats DRM virtual connector as external to enable display mode change in VM.
+ inline constexpr char kDRMVirtualConnectorIsExternal[] =
+     "drm-virtual-connector-is-external";
+diff --git a/ui/base/win/shell.cc b/ui/base/win/shell.cc
+index c1dd924..4d8e206 100644
+--- a/ui/base/win/shell.cc
++++ b/ui/base/win/shell.cc
+@@ -13,6 +13,7 @@
+ #include <shellapi.h>
+ #include <wrl/client.h>
+ 
++#include "base/command_line.h"
+ #include "base/debug/alias.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
+@@ -200,4 +201,15 @@ void ClearWindowPropertyStore(HWND hwnd) {
+   DCHECK(FAILED(pps->GetCount(&property_count)) || property_count == 0);
+ }
+ 
++bool IsAeroGlassEnabled() {
++  // For testing in Win8+ (where it is not possible to disable composition) the
++  // user can specify this command line switch to mimic the behavior.  In this
++  // mode, cross-HWND transparency is not supported and various types of
++  // widgets fallback to more simplified rendering behavior.
++  // TODO(https://crbug.com/1385856): See if this switch and the code to support
++  // it can be removed.
++  return !base::CommandLine::ForCurrentProcess()->HasSwitch(
++      switches::kDisableDwmComposition);
++}
++
+ }  // namespace ui::win
+diff --git a/ui/base/win/shell.h b/ui/base/win/shell.h
+index f631169..acc544b 100644
+--- a/ui/base/win/shell.h
++++ b/ui/base/win/shell.h
+@@ -74,6 +74,11 @@ void SetRelaunchDetailsForWindow(const std::wstring& relaunch_command,
+ // Clears the Window Property Store on an HWND.
+ COMPONENT_EXPORT(UI_BASE) void ClearWindowPropertyStore(HWND hwnd);
+ 
++// Returns true if dwm composition is available and turned on on the current
++// platform.
++// This method supports a command-line override for testing.
++COMPONENT_EXPORT(UI_BASE) bool IsAeroGlassEnabled();
++
+ }  // namespace ui::win
+ 
+ #endif  // UI_BASE_WIN_SHELL_H_
+diff --git a/ui/message_center/views/message_view.cc b/ui/message_center/views/message_view.cc
+index 3325a29..0e65cdf 100644
+--- a/ui/message_center/views/message_view.cc
++++ b/ui/message_center/views/message_view.cc
+@@ -43,13 +43,17 @@
+ #include "base/time/time.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ namespace message_center {
+ 
+ namespace {
+ 
+ bool ShouldShowAeroShadowBorder() {
+ #if BUILDFLAG(IS_WIN)
+-  return true;
++  return ui::win::IsAeroGlassEnabled();
+ #else
+   return false;
+ #endif
+diff --git a/ui/platform_window/win/win_window.cc b/ui/platform_window/win/win_window.cc
+index 2f876bf..b360248 100644
+--- a/ui/platform_window/win/win_window.cc
++++ b/ui/platform_window/win/win_window.cc
+@@ -16,6 +16,7 @@
+ #include "base/notreached.h"
+ #include "base/strings/string_util_win.h"
+ #include "ui/base/cursor/platform_cursor.h"
++#include "ui/base/win/shell.h"
+ #include "ui/base/ime/input_method.h"
+ #include "ui/base/win/win_cursor.h"
+ #include "ui/events/event.h"
+@@ -218,9 +219,9 @@ bool WinWindow::ShouldWindowContentsBeTransparent() const {
+   // by the DWM rather than Chrome, so that area can show through.  This
+   // function does not describe the transparency of the whole window appearance,
+   // but merely of the content Chrome draws, so even when the system titlebars
+-  // appear opaque, the content above them needs to be transparent, or they'll
+-  // be covered by a black (undrawn) region.
+-  return !IsFullscreen();
++  // appear opaque (Win 8+), the content above them needs to be transparent, or
++  // they'll be covered by a black (undrawn) region.
++  return ui::win::IsAeroGlassEnabled() && !IsFullscreen();
+ }
+ 
+ void WinWindow::SetZOrderLevel(ZOrderLevel order) {
+diff --git a/ui/views/bubble/bubble_border.cc b/ui/views/bubble/bubble_border.cc
+index b5db4fb..0a1d6e8 100644
+--- a/ui/views/bubble/bubble_border.cc
++++ b/ui/views/bubble/bubble_border.cc
+@@ -484,13 +484,17 @@ void BubbleBorder::Paint(const views::View& view, gfx::Canvas* canvas) {
+     return;
+   }
+ 
+-  gfx::ScopedCanvas scoped(canvas);
+-  SkRRect r_rect = GetClientRect(view);
+-  canvas->sk_canvas()->clipRRect(r_rect, SkClipOp::kDifference,
+-                                 true /*doAntiAlias*/);
+-  DrawBorderAndShadowImpl(r_rect, &cc::PaintCanvas::drawRRect, canvas,
+-                          view.GetColorProvider(), ShouldDrawStroke(),
+-                          md_shadow_elevation_, shadow_);
++  if (shadow_ == NO_SHADOW_LEGACY) {
++    PaintNoShadowLegacy(view, canvas);
++  } else {
++    gfx::ScopedCanvas scoped(canvas);
++    SkRRect r_rect = GetClientRect(view);
++    canvas->sk_canvas()->clipRRect(r_rect, SkClipOp::kDifference,
++                                   true /*doAntiAlias*/);
++    DrawBorderAndShadowImpl(r_rect, &cc::PaintCanvas::drawRRect, canvas,
++                            view.GetColorProvider(), ShouldDrawStroke(),
++                            md_shadow_elevation_, shadow_);
++  }
+ 
+   if (visible_arrow_) {
+     PaintVisibleArrow(view, canvas);
+@@ -516,6 +520,9 @@ gfx::Insets BubbleBorder::GetInsets() const {
+   gfx::Insets insets;
+ 
+   switch (shadow_) {
++    case NO_SHADOW_LEGACY:
++      insets = gfx::Insets(kBorderThicknessDip);
++      break;
+     case STANDARD_SHADOW:
+ #if BUILDFLAG(IS_CHROMEOS)
+     case CHROMEOS_SYSTEM_UI_SHADOW:
+@@ -731,6 +738,19 @@ void BubbleBorder::PaintNoShadow(const View& view, gfx::Canvas* canvas) {
+   canvas->sk_canvas()->drawColor(SkColors::kTransparent, SkBlendMode::kSrc);
+ }
+ 
++void BubbleBorder::PaintNoShadowLegacy(const View& view, gfx::Canvas* canvas) {
++  gfx::RectF bounds(view.GetLocalBounds());
++  bounds.Inset(gfx::InsetsF(kBorderThicknessDip / 2.0f));
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(kBorderThicknessDip);
++  SkColor kBorderColor =
++      view.GetColorProvider()->GetColor(ui::kColorBubbleBorder);
++  flags.setColor(kBorderColor);
++  canvas->DrawRoundRect(bounds, 0, flags);
++}
++
+ void BubbleBorder::PaintVisibleArrow(const View& view, gfx::Canvas* canvas) {
+   gfx::Point arrow_origin = visible_arrow_rect_.origin();
+   View::ConvertPointFromScreen(&view, &arrow_origin);
+diff --git a/ui/views/bubble/bubble_border.h b/ui/views/bubble/bubble_border.h
+index 77bb3f2..f133717 100644
+--- a/ui/views/bubble/bubble_border.h
++++ b/ui/views/bubble/bubble_border.h
+@@ -71,7 +71,10 @@ class VIEWS_EXPORT BubbleBorder : public Border {
+   };
+ 
+   enum Shadow {
+-    STANDARD_SHADOW = 0,
++    // NO_SHADOW_LEGACY is obsolete. Used only for Win7 where custom shadows are
++    // not supported.
++    NO_SHADOW_LEGACY = 0,
++    STANDARD_SHADOW,
+ #if BUILDFLAG(IS_CHROMEOS)
+     // CHROMEOS_SYSTEM_UI_SHADOW uses ChromeOS system UI shadow style.
+     CHROMEOS_SYSTEM_UI_SHADOW,
+@@ -308,6 +311,10 @@ class VIEWS_EXPORT BubbleBorder : public Border {
+   // to make the window shape based on insets and GetBorderCornerRadius().
+   void PaintNoShadow(const View& view, gfx::Canvas* canvas);
+ 
++  // Paint for the NO_SHADOW_LEGACY shadow type. This paints a simple line
++  // border.
++  void PaintNoShadowLegacy(const View& view, gfx::Canvas* canvas);
++
+   // Paint a visible arrow pointing to the anchor region.
+   void PaintVisibleArrow(const View& view, gfx::Canvas* canvas);
+ 
+diff --git a/ui/views/bubble/bubble_border_unittest.cc b/ui/views/bubble/bubble_border_unittest.cc
+index b34b91f..dd37418 100644
+--- a/ui/views/bubble/bubble_border_unittest.cc
++++ b/ui/views/bubble/bubble_border_unittest.cc
+@@ -212,7 +212,8 @@ TEST_F(BubbleBorderTest, IsArrowAtCenter) {
+ }
+ 
+ TEST_F(BubbleBorderTest, GetSizeForContentsSizeTest) {
+-  views::BubbleBorder border(BubbleBorder::NONE, BubbleBorder::NO_SHADOW);
++  views::BubbleBorder border(BubbleBorder::NONE,
++                             BubbleBorder::NO_SHADOW_LEGACY);
+ 
+   const gfx::Insets kInsets = border.GetInsets();
+ 
+diff --git a/ui/views/bubble/bubble_dialog_delegate_view.cc b/ui/views/bubble/bubble_dialog_delegate_view.cc
+index 970ef5e..25df859 100644
+--- a/ui/views/bubble/bubble_dialog_delegate_view.cc
++++ b/ui/views/bubble/bubble_dialog_delegate_view.cc
+@@ -181,6 +181,14 @@ class BubbleDialogFrameView : public BubbleFrameView {
+   gfx::Size GetMaximumSize() const override { return gfx::Size(); }
+ };
+ 
++bool CustomShadowsSupported() {
++#if BUILDFLAG(IS_WIN)
++  return ui::win::IsAeroGlassEnabled();
++#else
++  return true;
++#endif
++}
++
+ // Create a widget to host the bubble.
+ Widget* CreateBubbleWidget(BubbleDialogDelegate* bubble,
+                            Widget::InitParams::Ownership ownership =
+@@ -188,7 +196,9 @@ Widget* CreateBubbleWidget(BubbleDialogDelegate* bubble,
+   auto bubble_widget = std::make_unique<BubbleWidget>();
+   Widget::InitParams bubble_params(ownership, Widget::InitParams::TYPE_BUBBLE);
+   bubble_params.delegate = bubble;
+-  bubble_params.opacity = Widget::InitParams::WindowOpacity::kTranslucent;
++  bubble_params.opacity = CustomShadowsSupported()
++                              ? Widget::InitParams::WindowOpacity::kTranslucent
++                              : Widget::InitParams::WindowOpacity::kOpaque;
+   bubble_params.accept_events = bubble->accept_events();
+   bubble_params.accept_drag_drop = bubble->accept_drag_drop();
+   bubble_params.remove_standard_frame = true;
+@@ -202,8 +212,10 @@ Widget* CreateBubbleWidget(BubbleDialogDelegate* bubble,
+   // Use a window default shadow if the bubble doesn't provides its own.
+   if (bubble->GetShadow() == BubbleBorder::NO_SHADOW) {
+     bubble_params.shadow_type = Widget::InitParams::ShadowType::kDefault;
+-  } else {
++  } else if (CustomShadowsSupported()) {
+     bubble_params.shadow_type = Widget::InitParams::ShadowType::kNone;
++  } else {
++    bubble_params.shadow_type = Widget::InitParams::ShadowType::kDrop;
+   }
+   gfx::NativeView parent = gfx::NativeView();
+   if (bubble->has_parent()) {
+@@ -703,9 +715,8 @@ std::unique_ptr<FrameView> BubbleDialogDelegate::CreateFrameView(
+   }
+   border->set_draw_border_stroke(border_style_.draw_border_stroke);
+ 
+-  if (GetParams().round_corners) {
++  if (CustomShadowsSupported() && GetParams().round_corners)
+     border->set_rounded_corners(gfx::RoundedCornersF(GetCornerRadius()));
+-  }
+ 
+   frame->SetBubbleBorder(std::move(border));
+   return frame;
+@@ -806,7 +817,9 @@ BubbleBorder::Shadow BubbleDialogDelegate::GetShadow() const {
+   if (!Widget::IsWindowCompositingSupported()) {
+     return BubbleBorder::Shadow::NO_SHADOW;
+   }
+-  return shadow_config_.shadow_type;
++  if (CustomShadowsSupported() || shadow_config_.shadow_type == BubbleBorder::NO_SHADOW)
++    return shadow_config_.shadow_type;
++  return BubbleBorder::NO_SHADOW_LEGACY;
+ }
+ 
+ View* BubbleDialogDelegate::GetAnchorView() const {
+diff --git a/ui/views/controls/menu/menu_host.cc b/ui/views/controls/menu/menu_host.cc
+index 3fd9561..952358a 100644
+--- a/ui/views/controls/menu/menu_host.cc
++++ b/ui/views/controls/menu/menu_host.cc
+@@ -37,6 +37,10 @@
+ #include "ui/views/widget/native_widget_private.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ #if defined(USE_AURA)
+ #include "ui/aura/client/aura_constants.h"
+ #include "ui/aura/window.h"
+@@ -168,6 +172,12 @@ void MenuHost::InitMenuHost(const InitParams& init_params) {
+   params.opacity = (bubble_border || corner_radius)
+                        ? Widget::InitParams::WindowOpacity::kTranslucent
+                        : Widget::InitParams::WindowOpacity::kOpaque;
++#if BUILDFLAG(IS_WIN)
++  // Use layered windows to preserve menu corners and shadows without DWM.
++  params.force_software_compositing =
++      params.opacity == Widget::InitParams::WindowOpacity::kTranslucent &&
++      !ui::win::IsAeroGlassEnabled();
++#endif
+   // bubble_border draws rounded corners if it exists. Otherwise, let the
+   // platform draw the corners.
+   if (!bubble_border) {
+diff --git a/ui/views/examples/bubble_example.cc b/ui/views/examples/bubble_example.cc
+index 388a42d..4f74510 100644
+--- a/ui/views/examples/bubble_example.cc
++++ b/ui/views/examples/bubble_example.cc
+@@ -109,6 +109,11 @@ void BubbleExample::CreateExampleView(View* container) {
+   auto* const box_layout =
+       container->SetLayoutManager(std::make_unique<BoxLayout>(
+           BoxLayout::Orientation::kHorizontal, gfx::Insets(), 10));
++  no_shadow_legacy_ = container->AddChildView(std::make_unique<LabelButton>(
++      base::BindRepeating(&BubbleExample::ShowBubble, base::Unretained(this),
++                          &no_shadow_legacy_, BubbleBorder::NO_SHADOW_LEGACY,
++                          false),
++      u"No Shadow Legacy"));
+   box_layout->set_cross_axis_alignment(BoxLayout::CrossAxisAlignment::kCenter);
+   box_layout->set_main_axis_alignment(BoxLayout::MainAxisAlignment::kCenter);
+ 
+@@ -123,7 +128,7 @@ void BubbleExample::CreateExampleView(View* container) {
+       u"No Shadow"));
+   persistent_ = container->AddChildView(std::make_unique<LabelButton>(
+       base::BindRepeating(&BubbleExample::ShowBubble, base::Unretained(this),
+-                          &persistent_, BubbleBorder::NO_SHADOW, true),
++                          &persistent_, BubbleBorder::NO_SHADOW_LEGACY, true),
+       u"Persistent"));
+ }
+ 
+diff --git a/ui/views/examples/bubble_example.h b/ui/views/examples/bubble_example.h
+index 808a0e1..6f6b302 100644
+--- a/ui/views/examples/bubble_example.h
++++ b/ui/views/examples/bubble_example.h
+@@ -36,6 +36,7 @@ class VIEWS_EXAMPLES_EXPORT BubbleExample : public ExampleBase {
+                   bool persistent,
+                   const ui::Event& event);
+ 
++  raw_ptr<Button> no_shadow_legacy_;
+   raw_ptr<Button> standard_shadow_;
+   raw_ptr<Button> no_shadow_;
+   raw_ptr<Button> persistent_;
+diff --git a/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc b/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
+index 5218dbf..0f91d21 100644
+--- a/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
++++ b/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
+@@ -48,6 +48,7 @@
+ #include "ui/base/ui_base_features.h"
+ #include "ui/base/win/event_creation_utils.h"
+ #include "ui/base/win/hwnd_metrics.h"
++#include "ui/base/win/shell.h"
+ #include "ui/base/win/win_cursor.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider_key.h"
+@@ -743,10 +744,15 @@ std::unique_ptr<FrameView> DesktopWindowTreeHostWin::CreateFrameView() {
+ }
+ 
+ bool DesktopWindowTreeHostWin::ShouldUseNativeFrame() const {
+-  return true;
++  return ui::win::IsAeroGlassEnabled();
+ }
+ 
+ bool DesktopWindowTreeHostWin::ShouldWindowContentsBeTransparent() const {
++  // Explicitly translucent windows also need an alpha background without DWM.
++  if (message_handler_->is_translucent()) {
++    return true;
++  }
++
+   // The window contents need to be transparent when the titlebar area is drawn
+   // by the DWM rather than Chrome, so that area can show through.  This
+   // function does not describe the transparency of the whole window appearance,
+diff --git a/ui/views/widget/widget_hwnd_utils.cc b/ui/views/widget/widget_hwnd_utils.cc
+index c7be11d..8a0c882 100644
+--- a/ui/views/widget/widget_hwnd_utils.cc
++++ b/ui/views/widget/widget_hwnd_utils.cc
+@@ -17,6 +17,10 @@
+ #include "ui/views/widget/widget_delegate.h"
+ #include "ui/views/win/hwnd_message_handler.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ namespace views {
+ 
+ namespace {
+@@ -128,7 +132,12 @@ WindowStyles CalculateWindowStylesFromInitParams(
+           (!base::FeatureList::IsEnabled(
+                ::features::kOmitNativeFrameOnShadowlessMenus) ||
+            params.shadow_type != Widget::InitParams::ShadowType::kNone)) {
+-        styles.style |= WS_THICKFRAME;
++        // If the platform doesn't support drop shadow, decorate the Window
++        // with just a border.
++        if (ui::win::IsAeroGlassEnabled())
++          styles.style |= WS_THICKFRAME;
++        else
++          styles.style |= WS_BORDER;
+       }
+       styles.ex_style |= WS_EX_TOOLWINDOW;
+       break;
+@@ -178,9 +187,11 @@ void ConfigureWindowStyles(
+   //    in its style and must not have WS_SIZEBOX, WS_THICKFRAME, or
+   //    WS_CAPTION in its style.
+   //
++  // This doesn't work when Aero is disabled, so disable it in that case.
+   // Software composited windows can continue to use WS_EX_LAYERED.
+   bool is_translucent =
+-      (params.opacity == Widget::InitParams::WindowOpacity::kTranslucent);
++      (params.opacity == Widget::InitParams::WindowOpacity::kTranslucent &&
++       (ui::win::IsAeroGlassEnabled() || params.force_software_compositing));
+ 
+   WindowStyles styles = CalculateWindowStylesFromInitParams(
+       params, widget_delegate, native_widget_delegate, is_translucent);
+diff --git a/ui/views/win/fullscreen_handler.cc b/ui/views/win/fullscreen_handler.cc
+index 3acc840..d363eda 100644
+--- a/ui/views/win/fullscreen_handler.cc
++++ b/ui/views/win/fullscreen_handler.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ 
+ #include "base/win/win_util.h"
++#include "ui/base/win/shell.h"
+ #include "ui/display/types/display_constants.h"
+ #include "ui/display/win/screen_win.h"
+ #include "ui/display/win/screen_win_display.h"
+@@ -65,6 +66,12 @@ void FullscreenHandler::ProcessFullscreen(bool fullscreen,
+                                           int64_t target_display_id) {
+   std::unique_ptr<ScopedFullscreenVisibility> visibility;
+ 
++  // With Aero enabled disabling the visibility causes the window to disappear
++  // for several frames, which looks worse than doing other updates
++  // non-atomically.
++  if (!ui::win::IsAeroGlassEnabled())
++    visibility = std::make_unique<ScopedFullscreenVisibility>(hwnd_);
++
+   // Save current window state if not already fullscreen.
+   if (!fullscreen_) {
+     saved_window_info_.style = ::GetWindowLong(hwnd_, GWL_STYLE);
+diff --git a/ui/views/win/hwnd_message_handler.cc b/ui/views/win/hwnd_message_handler.cc
+index 07d40b7..bea8e0e 100644
+--- a/ui/views/win/hwnd_message_handler.cc
++++ b/ui/views/win/hwnd_message_handler.cc
+@@ -55,6 +55,7 @@
+ #include "ui/base/win/lock_state.h"
+ #include "ui/base/win/mouse_wheel_util.h"
+ #include "ui/base/win/session_change_observer.h"
++#include "ui/base/win/shell.h"
+ #include "ui/base/win/touch_input.h"
+ #include "ui/base/win/win_cursor.h"
+ #include "ui/display/screen.h"
+@@ -449,7 +450,8 @@ class HWNDMessageHandler::ScopedRedrawLock {
+         hwnd_(owner_->hwnd()),
+         should_lock_(owner_->IsVisible() && !owner->HasChildRenderingWindow() &&
+                      ::IsWindow(hwnd_) && !owner_->IsHeadless() &&
+-                     (!(::GetWindowLong(hwnd_, GWL_STYLE) & WS_CAPTION))) {
++                     (!(::GetWindowLong(hwnd_, GWL_STYLE) & WS_CAPTION) ||
++                      !ui::win::IsAeroGlassEnabled())) {
+     if (should_lock_) {
+       owner_->LockUpdates();
+     }
+@@ -802,7 +804,8 @@ std::vector<HWND> HWNDMessageHandler::GetOwnedWindows() {
+ }
+ 
+ void HWNDMessageHandler::SetDwmFrameExtension(DwmFrameState state) {
+-  if (!delegate_->HasFrame() && !is_translucent_) {
++  if (!delegate_->HasFrame() && ui::win::IsAeroGlassEnabled() &&
++      !is_translucent_) {
+     gfx::Insets insets;
+     if (state == DwmFrameState::kOn && !IsMaximized()) {
+       insets.set_top(1);
+@@ -2333,7 +2336,8 @@ void HWNDMessageHandler::OnEnterSizeMove() {
+ 
+ LRESULT HWNDMessageHandler::OnEraseBkgnd(HDC dc) {
+   gfx::Insets insets;
+-  if (delegate_->GetDwmFrameInsetsInPixels(&insets) && !insets.IsEmpty() &&
++  if (ui::win::IsAeroGlassEnabled() &&
++      delegate_->GetDwmFrameInsetsInPixels(&insets) && !insets.IsEmpty() &&
+       needs_dwm_frame_clear_) {
+     // This is necessary to avoid white flashing in the titlebar area around the
+     // minimize/maximize/close buttons.
+@@ -2907,7 +2911,7 @@ LRESULT HWNDMessageHandler::OnNCHitTest(const gfx::Point& point) {
+ 
+   // If the DWM is rendering the window controls, we need to give the DWM's
+   // default window procedure first chance to handle hit testing.
+-  if (HasSystemFrame() &&
++  if (HasSystemFrame() && ui::win::IsAeroGlassEnabled() &&
+       delegate_->GetFrameMode() != FrameMode::SYSTEM_DRAWN_NO_CONTROLS) {
+     LRESULT result;
+     if (DwmDefWindowProc(hwnd(), WM_NCHITTEST, 0,
+@@ -2955,31 +2959,33 @@ void HWNDMessageHandler::OnNCPaint(HRGN rgn) {
+   // It's required to avoid some native painting artifacts from appearing when
+   // the window is resized.
+   if (!delegate_->HasNonClientView() || IsFrameSystemDrawn()) {
+-    // The default WM_NCPAINT handler under Aero Glass doesn't clear the
+-    // nonclient area, so it'll remain the default white color. That area is
+-    // invisible initially (covered by the window border) but can become
+-    // temporarily visible on maximizing or fullscreening, so clear it here.
+-    HDC dc = GetWindowDC(hwnd());
+-    RECT client_rect;
+-    ::GetClientRect(hwnd(), &client_rect);
+-    ::MapWindowPoints(hwnd(), nullptr, reinterpret_cast<POINT*>(&client_rect),
+-                      2);
+-    ::OffsetRect(&client_rect, static_cast<int>(-window_rect.left),
+-                 static_cast<int>(-window_rect.top));
+-    // client_rect now is in window space.
+-
+-    base::win::ScopedGDIObject<HRGN> base(
+-        ::CreateRectRgnIndirect(&dirty_region));
+-    base::win::ScopedGDIObject<HRGN> client(
+-        ::CreateRectRgnIndirect(&client_rect));
+-    base::win::ScopedGDIObject<HRGN> nonclient(::CreateRectRgn(0, 0, 0, 0));
+-    ::CombineRgn(nonclient.get(), base.get(), client.get(), RGN_DIFF);
+-
+-    ::SelectClipRgn(dc, nonclient.get());
+-    HBRUSH brush = CreateSolidBrush(0);
+-    ::FillRect(dc, &dirty_region, brush);
+-    ::DeleteObject(brush);
+-    ::ReleaseDC(hwnd(), dc);
++    if (ui::win::IsAeroGlassEnabled()) {
++      // The default WM_NCPAINT handler under Aero Glass doesn't clear the
++      // nonclient area, so it'll remain the default white color. That area is
++      // invisible initially (covered by the window border) but can become
++      // temporarily visible on maximizing or fullscreening, so clear it here.
++      HDC dc = GetWindowDC(hwnd());
++      RECT client_rect;
++      ::GetClientRect(hwnd(), &client_rect);
++      ::MapWindowPoints(hwnd(), nullptr, reinterpret_cast<POINT*>(&client_rect),
++                        2);
++      ::OffsetRect(&client_rect, static_cast<int>(-window_rect.left),
++                   static_cast<int>(-window_rect.top));
++      // client_rect now is in window space.
++
++      base::win::ScopedGDIObject<HRGN> base(
++          ::CreateRectRgnIndirect(&dirty_region));
++      base::win::ScopedGDIObject<HRGN> client(
++          ::CreateRectRgnIndirect(&client_rect));
++      base::win::ScopedGDIObject<HRGN> nonclient(::CreateRectRgn(0, 0, 0, 0));
++      ::CombineRgn(nonclient.get(), base.get(), client.get(), RGN_DIFF);
++
++      ::SelectClipRgn(dc, nonclient.get());
++      HBRUSH brush = CreateSolidBrush(0);
++      ::FillRect(dc, &dirty_region, brush);
++      ::DeleteObject(brush);
++      ::ReleaseDC(hwnd(), dc);
++    }
+     SetMsgHandled(FALSE);
+     return;
+   }
+@@ -4180,7 +4186,8 @@ void HWNDMessageHandler::UpdateDwmFrame() {
+   TRACE_EVENT0("ui", "HWNDMessageHandler::UpdateDwmFrame");
+ 
+   gfx::Insets insets;
+-  if (delegate_->GetDwmFrameInsetsInPixels(&insets)) {
++  if (ui::win::IsAeroGlassEnabled() &&
++      delegate_->GetDwmFrameInsetsInPixels(&insets)) {
+     // Avoid redundant cross-process DWM calls when the margins haven't changed.
+     if (last_dwm_frame_insets_ == insets) {
+       return;
+@@ -4288,6 +4295,7 @@ bool HWNDMessageHandler::HandleMouseInputForCaption(unsigned int message,
+       // If the DWM is rendering the window controls, we need to give the DWM's
+       // default window procedure the chance to repaint the window border icons
+       if (HasSystemFrame()) {
++      if (ui::win::IsAeroGlassEnabled())
+         handled = DwmDefWindowProc(hwnd(), WM_NCMOUSELEAVE, 0, 0, nullptr) != 0;
+       }
+       break;
+diff --git a/ui/views/window/dialog_delegate.cc b/ui/views/window/dialog_delegate.cc
+index 96c56ba..f05a05e 100644
+--- a/ui/views/window/dialog_delegate.cc
++++ b/ui/views/window/dialog_delegate.cc
+@@ -38,6 +38,10 @@
+ #include "ui/views/window/dialog_client_view.h"
+ #include "ui/views/window/dialog_observer.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ namespace views {
+ 
+ namespace {
+@@ -130,6 +134,11 @@ bool DialogDelegate::CanSupportCustomFrame(gfx::NativeView parent) {
+   // The new style doesn't support unparented dialogs on Linux desktop.
+   return parent != nullptr;
+ #else
++#if BUILDFLAG(IS_WIN)
++  // The new style doesn't support unparented dialogs on Windows Classic themes.
++  if (!ui::win::IsAeroGlassEnabled())
++    return parent != nullptr;
++#endif
+   return true;
+ #endif
+ }
+diff --git a/ui/wm/core/window_animations.cc b/ui/wm/core/window_animations.cc
+index 1364ecd..b56b6ff 100644
+--- a/ui/wm/core/window_animations.cc
++++ b/ui/wm/core/window_animations.cc
+@@ -42,6 +42,10 @@
+ #include "ui/wm/core/wm_core_switches.h"
+ #include "ui/wm/public/animation_host.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "ui/base/win/shell.h"
++#endif
++
+ DEFINE_UI_CLASS_PROPERTY_TYPE(wm::WindowVisibilityAnimationCallback*)
+ 
+ namespace wm {
+@@ -734,6 +738,11 @@ bool WindowAnimationsDisabled(aura::Window* window) {
+       gfx::ScopedAnimationDurationScaleMode::NON_ZERO_DURATION) {
+     return false;
+   }
++#if BUILDFLAG(IS_WIN)
++  // The new style doesn't support unparented dialogs on Windows Classic themes.
++  if (!ui::win::IsAeroGlassEnabled())
++    return true;
++#endif
+ 
+   // Let the user decide whether or not to play the animation.
+   return !gfx::Animation::ShouldRenderRichAnimation();

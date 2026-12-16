@@ -1,0 +1,19 @@
+diff --git a/chrome/browser/shell_integration_win.cc b/chrome/browser/shell_integration_win.cc
+--- a/chrome/browser/shell_integration_win.cc
++++ b/chrome/browser/shell_integration_win.cc
+@@ -788,9 +788,12 @@
+ }
+ 
+ std::wstring GetHttpSchemeUserChoiceProgId() {
+-  return QuerySchemeUserChoiceProgId(CreateAssociationRegistration().Get(),
+-                                     L"http")
+-      .value_or(std::wstring());
++  std::wstring prog_id;
++  base::win::RegKey key(HKEY_CURRENT_USER, ShellUtil::kRegVistaUrlPrefs,
++                        KEY_QUERY_VALUE);
++  if (key.Valid())
++    key.ReadValue(L"ProgId", &prog_id);
++  return prog_id;
+ }
+ 
+ // Checks if any shortcut in `directory` points to `chrome_exe` and is confirmed

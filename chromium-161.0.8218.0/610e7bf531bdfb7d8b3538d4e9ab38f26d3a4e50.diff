@@ -1,0 +1,328 @@
+diff --git a/mojo/core/broker.h b/mojo/core/broker.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd71e5a329bc86fd5ab4a6f60699d765058f4a0c
+--- /dev/null
++++ b/mojo/core/broker.h
+@@ -0,0 +1,43 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MOJO_CORE_BROKER_H_
++#define MOJO_CORE_BROKER_H_
++
++#include "base/memory/writable_shared_memory_region.h"
++#include "base/synchronization/lock.h"
++#include "mojo/public/cpp/platform/platform_handle.h"
++
++namespace mojo {
++namespace core {
++
++// The Broker is a channel to the broker process, which allows synchronous IPCs
++// to fulfill shared memory allocation requests on some platforms.
++class Broker {
++ public:
++  explicit Broker(PlatformHandle handle);
++
++  Broker(const Broker&) = delete;
++  Broker& operator=(const Broker&) = delete;
++
++  ~Broker();
++
++  // Request a shared buffer from the broker process. Blocks the current thread.
++  base::WritableSharedMemoryRegion GetWritableSharedMemoryRegion(
++      size_t num_bytes);
++
++ private:
++  // Handle to the broker process, used for synchronous IPCs.
++  PlatformHandle sync_channel_;
++
++  // Lock to only allow one sync message at a time. This avoids having to deal
++  // with message ordering since we can only have one request at a time
++  // in-flight.
++  base::Lock lock_;
++};
++
++}  // namespace core
++}  // namespace mojo
++
++#endif  // MOJO_CORE_BROKER_H_
+diff --git a/mojo/core/broker_host.cc b/mojo/core/broker_host.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0869ed128596fd2cbff41ce5d4e3b7a8af5b8fef
+--- /dev/null
++++ b/mojo/core/broker_host.cc
+@@ -0,0 +1,89 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "mojo/core/broker_host.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "base/compiler_specific.h"
++#include "base/logging.h"
++#include "base/memory/platform_shared_memory_region.h"
++#include "base/win/windows_handle_util.h"
++#include "mojo/core/broker_messages.h"
++#include "mojo/public/cpp/platform/platform_handle_security_util_win.h"
++
++namespace mojo {
++namespace core {
++
++BrokerHost::~BrokerHost() {
++  // We're always destroyed on the creation thread, which is the IO thread.
++  base::CurrentThread::Get()->RemoveDestructionObserver(this);
++
++  watcher_.StopWatching();
++  if (pending_) {
++    ::CancelIo(pipe_.get());
++    DWORD bytes_read;
++    ::GetOverlappedResult(pipe_.get(), &overlapped_, &bytes_read, TRUE);
++  }
++}
++
++void BrokerHost::OnBufferRequest(uint32_t num_bytes) {
++  base::subtle::PlatformSharedMemoryRegion region =
++      base::subtle::PlatformSharedMemoryRegion::CreateWritable(num_bytes);
++
++  BufferResponseData* response;
++  BrokerMessagePtr message = CreateBrokerMessage(
++      BrokerMessageType::BUFFER_RESPONSE, region.IsValid() ? 1 : 0, &response);
++  if (region.IsValid() &&
++      !PrepareHandleForClient(region.GetPlatformHandle(), message.get())) {
++    message =
++        CreateBrokerMessage(BrokerMessageType::BUFFER_RESPONSE, 0, &response);
++  }
++  if (!message->header.num_handles) {
++    response->guid_high = 0;
++    response->guid_low = 0;
++  } else {
++    const base::UnguessableToken& guid = region.GetGUID();
++    response->guid_high = guid.GetHighForSerialization();
++    response->guid_low = guid.GetLowForSerialization();
++  }
++
++  if (!Exchange(std::move(message))) {
++    delete this;
++  }
++}
++
++void BrokerHost::OnChannelMessage(const void* payload, size_t payload_size) {
++  if (payload_size < sizeof(BrokerMessageHeader)) {
++    delete this;
++    return;
++  }
++
++  const BrokerMessageHeader* header =
++      static_cast<const BrokerMessageHeader*>(payload);
++  switch (header->type) {
++    case BrokerMessageType::BUFFER_REQUEST:
++      if (payload_size ==
++          sizeof(BrokerMessageHeader) + sizeof(BufferRequestData)) {
++        const BufferRequestData* request =
++            reinterpret_cast<const BufferRequestData*>(UNSAFE_TODO(header + 1));
++        OnBufferRequest(request->size);
++        return;
++      }
++      break;
++
++    default:
++      DLOG(ERROR) << "Unexpected broker message type: " << header->type;
++      break;
++  }
++  delete this;
++}
++
++void BrokerHost::WillDestroyCurrentMessageLoop() {
++  delete this;
++}
++
++}  // namespace core
++}  // namespace mojo
+diff --git a/mojo/core/broker_host.h b/mojo/core/broker_host.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb3231c4b512ebd36930fa38ab3e1823012ba87b
+--- /dev/null
++++ b/mojo/core/broker_host.h
+@@ -0,0 +1,56 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MOJO_CORE_BROKER_HOST_H_
++#define MOJO_CORE_BROKER_HOST_H_
++
++#include <windows.h>
++
++#include "base/process/process.h"
++#include "base/task/current_thread.h"
++#include "base/win/object_watcher.h"
++#include "mojo/core/broker_messages.h"
++#include "mojo/public/cpp/platform/platform_channel_endpoint.h"
++
++namespace mojo {
++namespace core {
++
++// The BrokerHost is a channel to a broker client process, servicing synchronous
++// IPCs issued by the client.
++class BrokerHost : public base::win::ObjectWatcher::Delegate,
++                   public base::CurrentThread::DestructionObserver {
++ public:
++  BrokerHost(const BrokerHost&) = delete;
++  BrokerHost& operator=(const BrokerHost&) = delete;
++
++ private:
++  ~BrokerHost() override;
++
++  void OnObjectSignaled(HANDLE object) override;
++  bool Exchange(BrokerMessagePtr message);
++  void OnChannelMessage(const void* payload, size_t payload_size);
++
++  // base::CurrentThread::DestructionObserver:
++  void WillDestroyCurrentMessageLoop() override;
++
++  void OnBufferRequest(uint32_t num_bytes);
++
++  base::win::ScopedHandle pipe_;
++  base::win::ScopedHandle event_;
++  base::win::ObjectWatcher watcher_;
++  OVERLAPPED overlapped_ = {};
++  struct {
++    Channel::Message::Header header;
++    BrokerMessageHeader broker;
++    BufferRequestData data;
++  } request_ = {};
++  static_assert(sizeof(request_) == 28);
++  BrokerMessagePtr outgoing_message_;
++  bool pending_ = false;
++};
++
++}  // namespace core
++}  // namespace mojo
++
++#endif  // MOJO_CORE_BROKER_HOST_H_
+diff --git a/mojo/core/broker_messages.h b/mojo/core/broker_messages.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5769490f70ee5b9a2e311fe927ad7b06bef0cb3e
+--- /dev/null
++++ b/mojo/core/broker_messages.h
+@@ -0,0 +1,116 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MOJO_CORE_BROKER_MESSAGES_H_
++#define MOJO_CORE_BROKER_MESSAGES_H_
++
++#include <array>
++#include <memory>
++#include <stdint.h>
++
++#include "base/check_op.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "mojo/core/channel.h"
++
++namespace mojo {
++namespace core {
++
++#pragma pack(push, 1)
++
++enum BrokerMessageType : uint32_t {
++  BUFFER_REQUEST = 1,
++  BUFFER_RESPONSE = 2,
++};
++
++struct BrokerMessageHeader {
++  BrokerMessageType type;
++  uint32_t padding;
++};
++
++static_assert(IsAlignedForChannelMessage(sizeof(BrokerMessageHeader)),
++              "Invalid header size.");
++
++struct BufferRequestData {
++  uint32_t size;
++};
++
++struct BufferResponseData {
++  uint64_t guid_high;
++  uint64_t guid_low;
++};
++
++#pragma pack(pop)
++
++// Windows broker messages carry at most one HandleEntry and one region GUID.
++struct alignas(kChannelMessageAlignment) BrokerMessage {
++  Channel::Message::Header header = {};
++  std::array<uint8_t, 32> body = {};
++
++  size_t data_num_bytes() const { return header.num_bytes; }
++  void* data() { return this; }
++  size_t payload_size() const {
++    return header.num_bytes - header.num_header_bytes;
++  }
++  void* mutable_payload() {
++    return base::span(body)
++        .subspan(header.num_header_bytes - sizeof(header))
++        .data();
++  }
++  const void* payload() const {
++    return base::span(body)
++        .subspan(header.num_header_bytes - sizeof(header))
++        .data();
++  }
++
++  static std::unique_ptr<BrokerMessage> CreateMessage(size_t payload_size,
++                                                     size_t num_handles) {
++    auto message = std::make_unique<BrokerMessage>();
++    auto& header = message->header;
++    header.num_header_bytes = static_cast<uint16_t>(
++        sizeof(header) + num_handles * kChannelMessageAlignment);
++    header.num_bytes =
++        static_cast<uint32_t>(header.num_header_bytes + payload_size);
++    header.message_type = Channel::Message::MessageType::NORMAL;
++    header.num_handles = static_cast<uint16_t>(num_handles);
++    return message;
++  }
++};
++static_assert(sizeof(BrokerMessage) == 48);
++using BrokerMessagePtr = std::unique_ptr<BrokerMessage>;
++
++template <typename T>
++inline bool GetBrokerMessageData(BrokerMessage* message, T** out_data) {
++  const size_t required_size = sizeof(BrokerMessageHeader) + sizeof(T);
++  if (message->payload_size() < required_size) {
++    return false;
++  }
++
++  auto* header = static_cast<BrokerMessageHeader*>(message->mutable_payload());
++  *out_data = reinterpret_cast<T*>(UNSAFE_TODO(header + 1));
++  return true;
++}
++
++template <typename T>
++inline BrokerMessagePtr CreateBrokerMessage(BrokerMessageType type,
++                                               size_t num_handles,
++                                               T** out_message_data) {
++  static_assert(sizeof(T) <= sizeof(BufferResponseData));
++  CHECK_LE(num_handles, 1u);
++  const size_t message_size =
++      sizeof(BrokerMessageHeader) + sizeof(**out_message_data);
++  BrokerMessagePtr message =
++      BrokerMessage::CreateMessage(message_size, num_handles);
++  BrokerMessageHeader* header =
++      reinterpret_cast<BrokerMessageHeader*>(message->mutable_payload());
++  header->type = type;
++  header->padding = 0;
++  *out_message_data = reinterpret_cast<T*>(UNSAFE_TODO(header + 1));
++  return message;
++}
++
++}  // namespace core
++}  // namespace mojo
++
++#endif  // MOJO_CORE_BROKER_MESSAGES_H_

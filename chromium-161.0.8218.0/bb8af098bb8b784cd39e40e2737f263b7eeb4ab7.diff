@@ -1,0 +1,68 @@
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc b/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc
+index e9e3cfb..8c43012 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.cc
+@@ -88,6 +88,9 @@ ToolbarActionHoverCardBubbleView::ToolbarActionHoverCardBubbleView(
+   layout->SetCrossAxisAlignment(views::LayoutAlignment::kStretch);
+   layout->SetCollapseMargins(true);
+ 
++  corner_radius_ = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
++      views::Emphasis::kHigh);
++
+   // Set up content.
+   auto create_label = [](int context, int text_style,
+                          std::optional<ui::ColorId> color_id,
+@@ -141,8 +144,8 @@ ToolbarActionHoverCardBubbleView::ToolbarActionHoverCardBubbleView(
+       gfx::Insets::VH(kVerticalMargin, kHorizontalMargin)));
+ 
+   // Set up widget.
+-  set_corner_radius(ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
+-      views::Emphasis::kHigh));
++  if (using_rounded_corners())
++    set_corner_radius(corner_radius_.value());
+   views::BubbleDialogDelegateView::CreateBubble(this);
+   set_adjust_if_offscreen(true);
+ 
+@@ -255,6 +258,17 @@ bool ToolbarActionHoverCardBubbleView::IsPolicyLabelVisible() const {
+   return policy_label_->GetVisible();
+ }
+ 
++void ToolbarActionHoverCardBubbleView::OnThemeChanged() {
++  BubbleDialogDelegateView::OnThemeChanged();
++
++  // Bubble closes if the theme changes to the point where the border has to be
++  // regenerated. See crbug.com/1140256
++  if (!using_rounded_corners()) {
++    GetWidget()->Close();
++    return;
++  }
++}
++
+ void ToolbarActionHoverCardBubbleView::OnMouseEntered(
+     const ui::MouseEvent& event) {
+   BubbleDialogDelegateView::OnMouseEntered(event);
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.h b/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.h
+index fda7ec9..9fa0673 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_hover_card_bubble_view.h
+@@ -65,6 +65,11 @@ class ToolbarActionHoverCardBubbleView
+   class FadeLabel;
+   class FootnoteView;
+ 
++  bool using_rounded_corners() const { return corner_radius_.has_value(); }
++
++  // views::BubbleDialogDelegateView:
++  void OnThemeChanged() override;
++
+   // TODO(emiliapaz): rename to `extension_name_label_`.
+   raw_ptr<FadeLabelView> title_label_ = nullptr;
+   raw_ptr<FadeLabelView> action_title_label_ = nullptr;
+@@ -74,6 +79,8 @@ class ToolbarActionHoverCardBubbleView
+ 
+   raw_ptr<views::Separator> site_access_separator_;
+   raw_ptr<views::Separator> policy_separator_;
++
++  std::optional<int> corner_radius_;
+   base::WeakPtr<ToolbarActionHoverCardController> controller_;
+ };
+ 

@@ -1,0 +1,12 @@
+diff --git a/testing/variations/fieldtrial_testing_config.json b/testing/variations/fieldtrial_testing_config.json
+index 09c00e76b3b03..dec2228d811a0 100644
+--- a/testing/variations/fieldtrial_testing_config.json
++++ b/testing/variations/fieldtrial_testing_config.json
+@@ -6213,7 +6213,6 @@
+                     "enable_features": [
+                         "BuildTFLiteModelExecutionTaskOnLoadingThread",
+                         "DisableDragDropForUnneededWidgets",
+-                        "EagerlyResolveCoreDllsImports",
+                         "HarfBuzzZeroCopyFontTable",
+                         "I18nOptimizations",
+                         "LabelDefaultTooltipFastPath",
