@@ -1,0 +1,709 @@
+diff --git a/mojo/core/BUILD.gn b/mojo/core/BUILD.gn
+index c3fcaa9bb3389af9f31fdb6327ad418798ed78bd..fd7830e24975153e126139efcc195450a6d12e25 100644
+--- a/mojo/core/BUILD.gn
++++ b/mojo/core/BUILD.gn
+@@ -145,7 +145,14 @@ source_set("impl_for_embedder") {
+   deps = [ "//crypto" ]
+ 
+   if (is_win) {
+-    sources += [ "channel_win.cc" ]
++    sources += [
++      "broker.h",
++      "broker_host.cc",
++      "broker_host.h",
++      "broker_messages.h",
++      "broker_win.cc",
++      "channel_win.cc",
++    ]
+   }
+ 
+   if (!is_debug && !optimize_for_size) {
+diff --git a/mojo/core/broker.h b/mojo/core/broker.h
+index dd71e5a329bc86fd5ab4a6f60699d765058f4a0c..654abbf5098498512a2816750127c9da6c301e41 100644
+--- a/mojo/core/broker.h
++++ b/mojo/core/broker.h
+@@ -7,6 +7,7 @@
+ 
+ #include "base/memory/writable_shared_memory_region.h"
+ #include "base/synchronization/lock.h"
++#include "mojo/public/cpp/platform/platform_channel_endpoint.h"
+ #include "mojo/public/cpp/platform/platform_handle.h"
+ 
+ namespace mojo {
+@@ -16,13 +17,24 @@ namespace core {
+ // to fulfill shared memory allocation requests on some platforms.
+ class Broker {
+  public:
+-  explicit Broker(PlatformHandle handle);
++  // Note: If |wait_for_channel_handle| is |true|, this constructor blocks the
++  // calling thread until it reads first message from |handle|, which must
++  // contain another PlatformHandle for a NodeChannel.
++  //
++  // Otherwise, no initialization message is expected and this will not wait for
++  // one.
++  Broker(PlatformHandle handle, bool wait_for_channel_handle);
+ 
+   Broker(const Broker&) = delete;
+   Broker& operator=(const Broker&) = delete;
+ 
+   ~Broker();
+ 
++  // Returns the platform handle that should be used to establish a NodeChannel
++  // to the process which is inviting us to join its network. This is the first
++  // handle read off the Broker channel upon construction.
++  PlatformChannelEndpoint GetInviterEndpoint();
++
+   // Request a shared buffer from the broker process. Blocks the current thread.
+   base::WritableSharedMemoryRegion GetWritableSharedMemoryRegion(
+       size_t num_bytes);
+@@ -31,6 +43,10 @@ class Broker {
+   // Handle to the broker process, used for synchronous IPCs.
+   PlatformHandle sync_channel_;
+ 
++  // Channel endpoint connected to the inviter process. Received in the
++  // first message over |sync_channel_|.
++  PlatformChannelEndpoint inviter_endpoint_;
++
+   // Lock to only allow one sync message at a time. This avoids having to deal
+   // with message ordering since we can only have one request at a time
+   // in-flight.
+diff --git a/mojo/core/broker_host.cc b/mojo/core/broker_host.cc
+index 0869ed128596fd2cbff41ce5d4e3b7a8af5b8fef..e5ea1a41487fc4a0bd157a2a304fff492091871b 100644
+--- a/mojo/core/broker_host.cc
++++ b/mojo/core/broker_host.cc
+@@ -17,6 +17,31 @@
+ namespace mojo {
+ namespace core {
+ 
++BrokerHost::BrokerHost(base::Process client_process,
++                       PlatformChannelEndpoint endpoint)
++    : client_process_(std::move(client_process)),
++      pipe_(endpoint.TakePlatformHandle().TakeHandle()),
++      event_(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
++  base::CurrentThread::Get()->AddDestructionObserver(this);
++}
++
++void BrokerHost::Start(PlatformChannelEndpoint inviter_endpoint) {
++  bool started = false;
++  if (event_.is_valid()) {
++    if (inviter_endpoint.is_valid()) {
++      // An XP sibling can keep the bootstrap pipe open after the client exits.
++      started =
++          process_watcher_.StartWatchingOnce(client_process_.Handle(), this) &&
++          SendChannel(inviter_endpoint.TakePlatformHandle());
++    } else {
++      started = Exchange(nullptr);
++    }
++  }
++  if (!started) {
++    delete this;
++  }
++}
++
+ BrokerHost::~BrokerHost() {
+   // We're always destroyed on the creation thread, which is the IO thread.
+   base::CurrentThread::Get()->RemoveDestructionObserver(this);
+@@ -29,6 +54,80 @@ BrokerHost::~BrokerHost() {
+   }
+ }
+ 
++bool BrokerHost::Exchange(BrokerMessagePtr message) {
++  outgoing_message_ = std::move(message);
++  overlapped_ = {};
++  overlapped_.hEvent = event_.get();
++  ::ResetEvent(event_.get());
++  DWORD bytes_read = 0;
++  BOOL result =
++      outgoing_message_
++          ? ::TransactNamedPipe(
++                pipe_.get(), outgoing_message_->data(),
++                static_cast<DWORD>(outgoing_message_->data_num_bytes()),
++                &request_, sizeof(request_), &bytes_read, &overlapped_)
++          : ::ReadFile(pipe_.get(), &request_, sizeof(request_), &bytes_read,
++                       &overlapped_);
++  if (!result && ::GetLastError() != ERROR_IO_PENDING) {
++    return false;
++  }
++  pending_ = true;
++  if (result) {
++    ::SetEvent(event_.get());
++  }
++  return watcher_.StartWatchingOnce(event_.get(), this);
++}
++
++void BrokerHost::OnObjectSignaled(HANDLE object) {
++  if (object == client_process_.Handle()) {
++    delete this;
++    return;
++  }
++  DWORD bytes_read = 0;
++  BOOL result =
++      ::GetOverlappedResult(pipe_.get(), &overlapped_, &bytes_read, FALSE);
++  pending_ = false;
++  if (!result || bytes_read != sizeof(request_) ||
++      request_.header.num_bytes != bytes_read ||
++      request_.header.num_header_bytes != sizeof(Channel::Message::Header) ||
++      request_.header.message_type != Channel::Message::MessageType::NORMAL ||
++      request_.header.num_handles != 0) {
++    delete this;
++    return;
++  }
++  OnChannelMessage(&request_.broker,
++                   sizeof(BrokerMessageHeader) + sizeof(BufferRequestData));
++}
++
++bool BrokerHost::PrepareHandleForClient(HANDLE handle, BrokerMessage* message) {
++  MaybeCheckIfHandleIsUnsafe(handle);
++  HANDLE out_handle;
++  if (!::DuplicateHandle(::GetCurrentProcess(), handle,
++                         client_process_.Handle(), &out_handle, 0, FALSE,
++                         DUPLICATE_SAME_ACCESS)) {
++    return false;
++  }
++  Channel::Message::HandleEntry entry = {base::win::HandleToUint32(out_handle)};
++  base::span(message->body).first<sizeof(entry)>().copy_from(
++      base::byte_span_from_ref(entry));
++  return true;
++}
++
++bool BrokerHost::SendChannel(PlatformHandle handle) {
++  CHECK(handle.is_valid());
++
++  InitData* data;
++  BrokerMessagePtr message =
++      CreateBrokerMessage(BrokerMessageType::INIT, 1, &data);
++  data->pipe_name_length = 0;
++
++  if (!PrepareHandleForClient(handle.GetHandle().get(), message.get())) {
++    return false;
++  }
++
++  return Exchange(std::move(message));
++}
++
+ void BrokerHost::OnBufferRequest(uint32_t num_bytes) {
+   base::subtle::PlatformSharedMemoryRegion region =
+       base::subtle::PlatformSharedMemoryRegion::CreateWritable(num_bytes);
+diff --git a/mojo/core/broker_host.h b/mojo/core/broker_host.h
+index fb3231c4b512ebd36930fa38ab3e1823012ba87b..52eb2ad2dc338b9b298c27a0a4fa67e3c0012b5d 100644
+--- a/mojo/core/broker_host.h
++++ b/mojo/core/broker_host.h
+@@ -21,6 +21,12 @@ namespace core {
+ class BrokerHost : public base::win::ObjectWatcher::Delegate,
+                    public base::CurrentThread::DestructionObserver {
+  public:
++  BrokerHost(base::Process client_process, PlatformChannelEndpoint endpoint);
++  void Start(PlatformChannelEndpoint inviter_endpoint);
++
++  // Send |handle| to the client, to be used to establish a NodeChannel to us.
++  bool SendChannel(PlatformHandle handle);
++
+   BrokerHost(const BrokerHost&) = delete;
+   BrokerHost& operator=(const BrokerHost&) = delete;
+ 
+@@ -36,6 +42,11 @@ class BrokerHost : public base::win::ObjectWatcher::Delegate,
+ 
+   void OnBufferRequest(uint32_t num_bytes);
+ 
++  bool PrepareHandleForClient(HANDLE handle,
++                              BrokerMessage* message);
++
++  base::Process client_process_;
++  base::win::ObjectWatcher process_watcher_;
+   base::win::ScopedHandle pipe_;
+   base::win::ScopedHandle event_;
+   base::win::ObjectWatcher watcher_;
+diff --git a/mojo/core/broker_messages.h b/mojo/core/broker_messages.h
+index 5769490f70ee5b9a2e311fe927ad7b06bef0cb3e..b5a9df1aa1dc32bff411d346dad4c4474d135366 100644
+--- a/mojo/core/broker_messages.h
++++ b/mojo/core/broker_messages.h
+@@ -12,6 +12,7 @@
+ #include "base/check_op.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "build/build_config.h"
+ #include "mojo/core/channel.h"
+ 
+ namespace mojo {
+@@ -20,8 +21,9 @@ namespace core {
+ #pragma pack(push, 1)
+ 
+ enum BrokerMessageType : uint32_t {
+-  BUFFER_REQUEST = 1,
+-  BUFFER_RESPONSE = 2,
++  INIT,
++  BUFFER_REQUEST,
++  BUFFER_RESPONSE,
+ };
+ 
+ struct BrokerMessageHeader {
+@@ -41,6 +43,15 @@ struct BufferResponseData {
+   uint64_t guid_low;
+ };
+ 
++#if BUILDFLAG(IS_WIN)
++struct InitData {
++  // NOTE: InitData in the payload is followed by string16 data with exactly
++  // |pipe_name_length| wide characters (i.e., |pipe_name_length|*2 bytes.)
++  // This applies to Windows only.
++  uint32_t pipe_name_length;
++};
++#endif
++
+ #pragma pack(pop)
+ 
+ // Windows broker messages carry at most one HandleEntry and one region GUID.
+diff --git a/mojo/core/broker_win.cc b/mojo/core/broker_win.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2afa6929f27fd946b7668765e18b5a504ca77b91
+--- /dev/null
++++ b/mojo/core/broker_win.cc
+@@ -0,0 +1,170 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "mojo/core/broker.h"
++
++#include <windows.h>
++
++#include <optional>
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/logging.h"
++#include "base/memory/platform_shared_memory_region.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/win/windows_handle_util.h"
++#include "mojo/core/broker_messages.h"
++#include "mojo/core/channel.h"
++
++namespace mojo {
++namespace core {
++
++namespace {
++
++// 256 bytes should be enough for anyone!
++const size_t kMaxBrokerMessageSize = 256;
++
++bool TakeHandlesFromBrokerMessage(BrokerMessage* message,
++                                  size_t num_handles,
++                                  PlatformHandle* out_handles) {
++  if (message->header.num_handles != num_handles) {
++    DLOG(ERROR) << "Received unexpected number of handles in broker message";
++    return false;
++  }
++  DCHECK_EQ(num_handles, 1u);
++  DCHECK(out_handles);
++  Channel::Message::HandleEntry entry;
++  base::byte_span_from_ref(entry).copy_from(
++      base::span(message->body).first<sizeof(entry)>());
++  HANDLE handle = base::win::Uint32ToHandle(entry.handle);
++  if (!handle || base::win::IsPseudoHandle(handle)) {
++    return false;
++  }
++  *out_handles = PlatformHandle(base::win::ScopedHandle(handle));
++  return true;
++}
++
++BrokerMessagePtr WaitForBrokerMessage(HANDLE pipe_handle,
++                                         BrokerMessageType expected_type) {
++  char buffer[kMaxBrokerMessageSize];
++  DWORD bytes_read = 0;
++  BOOL result = ::ReadFile(pipe_handle, buffer, kMaxBrokerMessageSize,
++                           &bytes_read, nullptr);
++  if (!result) {
++    // The pipe may be broken if the browser side has been closed, e.g. during
++    // browser shutdown. In that case the ReadFile call will fail and we
++    // shouldn't continue waiting.
++    PLOG(ERROR) << "Error reading broker pipe";
++    return nullptr;
++  }
++
++  if (bytes_read < sizeof(Channel::Message::Header) ||
++      bytes_read > sizeof(BrokerMessage)) {
++    return nullptr;
++  }
++  auto message = std::make_unique<BrokerMessage>();
++  base::byte_span_from_ref(*message).first(bytes_read).copy_from(
++      base::as_bytes(base::span(buffer)).first(bytes_read));
++  const auto& wire = message->header;
++  if (wire.message_type != Channel::Message::MessageType::NORMAL ||
++      wire.num_bytes != bytes_read || wire.num_handles > 1 ||
++      wire.num_header_bytes !=
++          sizeof(wire) + wire.num_handles * kChannelMessageAlignment ||
++      bytes_read < wire.num_header_bytes + sizeof(BrokerMessageHeader)) {
++    LOG(ERROR) << "Invalid broker message";
++    return nullptr;
++  }
++
++  const BrokerMessageHeader* header =
++      reinterpret_cast<const BrokerMessageHeader*>(message->payload());
++  if (header->type != expected_type) {
++    LOG(ERROR) << "Unexpected broker message type";
++    return nullptr;
++  }
++
++  return message;
++}
++
++}  // namespace
++
++Broker::Broker(PlatformHandle handle, bool wait_for_channel_handle)
++    : sync_channel_(std::move(handle)) {
++  CHECK(sync_channel_.is_valid());
++  if (!wait_for_channel_handle) {
++    return;
++  }
++
++  BrokerMessagePtr message = WaitForBrokerMessage(
++      sync_channel_.GetHandle().Get(), BrokerMessageType::INIT);
++
++  // If we fail to read a message (broken pipe), just return early. The inviter
++  // handle will be null and callers must handle this gracefully.
++  if (!message) {
++    return;
++  }
++
++  InitData* data;
++  if (!GetBrokerMessageData(message.get(), &data) || data->pipe_name_length) {
++    return;
++  }
++  PlatformHandle endpoint_handle;
++  if (TakeHandlesFromBrokerMessage(message.get(), 1, &endpoint_handle)) {
++    inviter_endpoint_ = PlatformChannelEndpoint(std::move(endpoint_handle));
++  }
++}
++
++Broker::~Broker() = default;
++
++PlatformChannelEndpoint Broker::GetInviterEndpoint() {
++  return std::move(inviter_endpoint_);
++}
++
++base::WritableSharedMemoryRegion Broker::GetWritableSharedMemoryRegion(
++    size_t num_bytes) {
++  base::AutoLock lock(lock_);
++  if (!base::IsValueInRangeForNumericType<int>(num_bytes)) {
++    return base::WritableSharedMemoryRegion();
++  }
++  BufferRequestData* buffer_request;
++  BrokerMessagePtr out_message = CreateBrokerMessage(
++      BrokerMessageType::BUFFER_REQUEST, 0, &buffer_request);
++  buffer_request->size = base::checked_cast<uint32_t>(num_bytes);
++  DWORD bytes_written = 0;
++  BOOL result =
++      ::WriteFile(sync_channel_.GetHandle().Get(), out_message->data(),
++                  static_cast<DWORD>(out_message->data_num_bytes()),
++                  &bytes_written, nullptr);
++  if (!result ||
++      static_cast<size_t>(bytes_written) != out_message->data_num_bytes()) {
++    PLOG(ERROR) << "Error sending sync broker message";
++    return base::WritableSharedMemoryRegion();
++  }
++
++  PlatformHandle handle;
++  BrokerMessagePtr response = WaitForBrokerMessage(
++      sync_channel_.GetHandle().Get(), BrokerMessageType::BUFFER_RESPONSE);
++  if (response && TakeHandlesFromBrokerMessage(response.get(), 1, &handle)) {
++    BufferResponseData* data;
++    if (!GetBrokerMessageData(response.get(), &data)) {
++      return base::WritableSharedMemoryRegion();
++    }
++    std::optional<base::UnguessableToken> guid =
++        base::UnguessableToken::Deserialize(data->guid_high, data->guid_low);
++    if (!guid.has_value()) {
++      return base::WritableSharedMemoryRegion();
++    }
++    auto region = base::subtle::PlatformSharedMemoryRegion::TakeOrFail(
++        handle.TakeHandle(),
++        base::subtle::PlatformSharedMemoryRegion::Mode::kWritable, num_bytes,
++        guid.value());
++    if (region.has_value()) {
++      return base::WritableSharedMemoryRegion::Deserialize(std::move(*region));
++    }
++  }
++
++  return base::WritableSharedMemoryRegion();
++}
++
++}  // namespace core
++}  // namespace mojo
+diff --git a/mojo/core/embedder/embedder.cc b/mojo/core/embedder/embedder.cc
+index a89e8eb3bb1eca88302e3a65c7efacb1f117ba27..77f343c2a4b73f377fd6ffc4833d55f59a90b1ad 100644
+--- a/mojo/core/embedder/embedder.cc
++++ b/mojo/core/embedder/embedder.cc
+@@ -32,6 +32,11 @@
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) ||
+         // BUILDFLAG(IS_ANDROID)
+ 
++#if BUILDFLAG(IS_WIN)
++#include "base/functional/bind.h"
++#include "base/location.h"
++#endif
++
+ namespace mojo::core {
+ 
+ namespace {
+@@ -116,6 +121,32 @@ void InstallMojoIpczBaseSharedMemoryHooks() {
+   ipcz_driver::BaseSharedMemoryService::InstallHooks();
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void StartSharedMemoryBroker(base::Process client_process,
++                             PlatformChannelEndpoint endpoint,
++                             PlatformChannelEndpoint inviter_endpoint) {
++  auto io_task_runner = GetIOTaskRunner();
++  if (client_process.IsValid() && endpoint.is_valid() && io_task_runner) {
++    io_task_runner->PostTask(
++        FROM_HERE,
++        base::BindOnce(&ipcz_driver::BaseSharedMemoryService::CreateBrokerHost,
++                       std::move(client_process), std::move(endpoint),
++                       std::move(inviter_endpoint)));
++  }
++}
++
++void InstallMojoIpczBaseSharedMemoryHooks(PlatformChannelEndpoint endpoint,
++                                          bool wait_for_channel_handle) {
++  ipcz_driver::BaseSharedMemoryService::CreateBrokerClient(
++      std::move(endpoint), wait_for_channel_handle);
++  InstallMojoIpczBaseSharedMemoryHooks();
++}
++
++PlatformChannelEndpoint GetInviterEndpoint() {
++  return ipcz_driver::BaseSharedMemoryService::GetInviterEndpoint();
++}
++#endif
++
+ const IpczAPI& GetIpczAPIForMojo() {
+   return GetIpczAPI();
+ }
+diff --git a/mojo/core/embedder/embedder.h b/mojo/core/embedder/embedder.h
+index 6fea8efb2b89cfe739d19c88c2e29121aa18b82a..7807a44b20113403d30f09fcdc9b9be1d9b9019e 100644
+--- a/mojo/core/embedder/embedder.h
++++ b/mojo/core/embedder/embedder.h
+@@ -59,6 +59,23 @@ COMPONENT_EXPORT(MOJO_CORE_EMBEDDER) void InitFeatures();
+ COMPONENT_EXPORT(MOJO_CORE_EMBEDDER)
+ void InstallMojoIpczBaseSharedMemoryHooks();
+ 
++#if BUILDFLAG(IS_WIN)
++// Services allocations for the process launched with the other end of the pipe.
++COMPONENT_EXPORT(MOJO_CORE_EMBEDDER)
++void StartSharedMemoryBroker(base::Process client_process,
++                             PlatformChannelEndpoint endpoint,
++                             PlatformChannelEndpoint inviter_endpoint);
++
++// Installs the hooks using a pipe inherited at process creation.
++COMPONENT_EXPORT(MOJO_CORE_EMBEDDER)
++void InstallMojoIpczBaseSharedMemoryHooks(PlatformChannelEndpoint endpoint,
++                                          bool wait_for_channel_handle);
++
++// Takes the endpoint received in the broker's first message on Windows XP.
++COMPONENT_EXPORT(MOJO_CORE_EMBEDDER)
++PlatformChannelEndpoint GetInviterEndpoint();
++#endif
++
+ // These functions expose the IpczAPI and IpczDriver structures used internally
+ // by the Mojo Core implementation.
+ COMPONENT_EXPORT(MOJO_CORE_EMBEDDER) const IpczAPI& GetIpczAPIForMojo();
+diff --git a/mojo/core/ipcz_driver/base_shared_memory_service.cc b/mojo/core/ipcz_driver/base_shared_memory_service.cc
+index c0ffc2ce43368e09c14e4118afc975bf3001ce0c..ca836ab6769e7040f4a0de93f74e0b0d6f1e16ae 100644
+--- a/mojo/core/ipcz_driver/base_shared_memory_service.cc
++++ b/mojo/core/ipcz_driver/base_shared_memory_service.cc
+@@ -31,6 +31,10 @@
+ #include "base/files/scoped_file.h"
+ #include "mojo/core/shared_memory_allocator.h"
+ #include "mojo/core/shared_memory_allocator_host.h"
++#elif BUILDFLAG(IS_WIN)
++#include "base/no_destructor.h"
++#include "mojo/core/broker.h"
++#include "mojo/core/broker_host.h"
+ #endif
+ 
+ namespace mojo::core::ipcz_driver {
+@@ -108,7 +112,11 @@ void WaitForClientConnection(ScopedIpczHandle portal) {
+ 
+ SharedMemoryAllocator* g_client = nullptr;
+ 
+-#endif  // SHARED_MEMORY_SERVICE_REQUIRED()
++#elif BUILDFLAG(IS_WIN)
++
++Broker* g_client = nullptr;
++
++#endif
+ 
+ base::WritableSharedMemoryRegion CreateWritableSharedMemoryRegion(size_t size) {
+   return BaseSharedMemoryService::CreateWritableRegion(size);
+@@ -180,6 +188,34 @@ void BaseSharedMemoryService::CreateClient(ScopedIpczHandle portal) {
+ #endif
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++// static
++void BaseSharedMemoryService::CreateBrokerHost(
++    base::Process client_process,
++    PlatformChannelEndpoint endpoint,
++    PlatformChannelEndpoint inviter_endpoint) {
++  // Self-owned.
++  auto* broker_host = new BrokerHost(std::move(client_process), std::move(endpoint));
++  broker_host->Start(std::move(inviter_endpoint));
++}
++
++// static
++void BaseSharedMemoryService::CreateBrokerClient(
++    PlatformChannelEndpoint endpoint,
++    bool wait_for_channel_handle) {
++  if (endpoint.is_valid()) {
++    static base::NoDestructor<Broker> client(endpoint.TakePlatformHandle(),
++                                             wait_for_channel_handle);
++    g_client = client.get();
++  }
++}
++
++// static
++PlatformChannelEndpoint BaseSharedMemoryService::GetInviterEndpoint() {
++  return g_client ? g_client->GetInviterEndpoint() : PlatformChannelEndpoint();
++}
++#endif
++
+ // static
+ void BaseSharedMemoryService::InstallHooks() {
+   base::SharedMemoryHooks::SetCreateHooks(&CreateReadOnlySharedMemoryRegion,
+@@ -190,7 +226,7 @@ void BaseSharedMemoryService::InstallHooks() {
+ // static
+ base::WritableSharedMemoryRegion BaseSharedMemoryService::CreateWritableRegion(
+     size_t size) {
+-#if SHARED_MEMORY_SERVICE_REQUIRED()
++#if SHARED_MEMORY_SERVICE_REQUIRED() || BUILDFLAG(IS_WIN)
+   if (!g_client) {
+     return {};
+   }
+diff --git a/mojo/core/ipcz_driver/base_shared_memory_service.h b/mojo/core/ipcz_driver/base_shared_memory_service.h
+index 5cfcb5462550a70a696cb3b5401c735a647fabb0..6f86375a37222cbbd2aff698ae1abdeeb1e4e420 100644
+--- a/mojo/core/ipcz_driver/base_shared_memory_service.h
++++ b/mojo/core/ipcz_driver/base_shared_memory_service.h
+@@ -6,10 +6,16 @@
+ #define MOJO_CORE_IPCZ_DRIVER_BASE_SHARED_MEMORY_SERVICE_H_
+ 
+ #include "base/memory/writable_shared_memory_region.h"
++#include "build/build_config.h"
+ #include "mojo/core/scoped_ipcz_handle.h"
+ #include "mojo/core/system_impl_export.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "base/process/process.h"
++#include "mojo/public/cpp/platform/platform_channel_endpoint.h"
++#endif
++
+ namespace mojo::core::ipcz_driver {
+ 
+ // BaseSharedMemoryService exposes service and client implementations for a
+@@ -41,6 +47,16 @@ class MOJO_SYSTEM_IMPL_EXPORT BaseSharedMemoryService {
+   // relative ordering of these calls is not important.
+   static void InstallHooks();
+ 
++#if BUILDFLAG(IS_WIN)
++  // The launcher binds the host to the process that inherited the client end.
++  static void CreateBrokerHost(base::Process client_process,
++                               PlatformChannelEndpoint endpoint,
++                               PlatformChannelEndpoint inviter_endpoint);
++  static void CreateBrokerClient(PlatformChannelEndpoint endpoint,
++                                 bool wait_for_channel_handle);
++  static PlatformChannelEndpoint GetInviterEndpoint();
++#endif
++
+   // Indirectly allocates a new shared memory region of `size` bytes using the
+   // global client object to issue a request and block on its response. If
+   // allocation fails for any reason, this returns an invalid region.
+diff --git a/mojo/public/cpp/platform/platform_channel.cc b/mojo/public/cpp/platform/platform_channel.cc
+index ab387a2b34b3c45531e8f006c6637eb9de12e43a..ad28deb416fb1079deab6d8e5e37f0f99ec9f3be 100644
+--- a/mojo/public/cpp/platform/platform_channel.cc
++++ b/mojo/public/cpp/platform/platform_channel.cc
+@@ -54,13 +54,16 @@ namespace {
+ 
+ #if BUILDFLAG(IS_WIN)
+ void CreateChannel(PlatformHandle* local_endpoint,
+-                   PlatformHandle* remote_endpoint) {
++                   PlatformHandle* remote_endpoint,
++                   PlatformChannel::Mode mode) {
++  const bool broker = mode == PlatformChannel::Mode::kBroker;
+   std::wstring pipe_name = NamedPlatformChannel::GetPipeNameFromServerName(
+       NamedPlatformChannel::GenerateRandomServerName(),
+       NamedPlatformChannel::PipeNameType::kLocalPipe);
+   DWORD kOpenMode =
+       PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+-  const DWORD kPipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE;
++  const DWORD kPipeMode = broker ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE
++                                 : PIPE_TYPE_BYTE | PIPE_READMODE_BYTE;
+   *local_endpoint = PlatformHandle(base::win::ScopedHandle(
+       ::CreateNamedPipeW(pipe_name.c_str(), kOpenMode, kPipeMode,
+                          1,           // Max instances.
+@@ -76,11 +79,11 @@ void CreateChannel(PlatformHandle* local_endpoint,
+       (FILE_GENERIC_READ | FILE_GENERIC_WRITE) & ~FILE_APPEND_DATA;
+   // The SECURITY_ANONYMOUS flag means that the server side cannot impersonate
+   // the client.
+-  DWORD kFlags =
+-      SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS | FILE_FLAG_OVERLAPPED;
+-  // Allow the handle to be inherited by child processes.
+-  SECURITY_ATTRIBUTES security_attributes = {sizeof(SECURITY_ATTRIBUTES),
+-                                             nullptr, TRUE};
++  DWORD kFlags = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS |
++                 (broker ? 0 : FILE_FLAG_OVERLAPPED);
++  SECURITY_ATTRIBUTES security_attributes = {
++      sizeof(SECURITY_ATTRIBUTES), nullptr,
++      mode != PlatformChannel::Mode::kBrokerTransfer};
+   *remote_endpoint = PlatformHandle(base::win::ScopedHandle(
+       ::CreateFileW(pipe_name.c_str(), kDesiredAccess, 0, &security_attributes,
+                     OPEN_EXISTING, kFlags, nullptr)));
+@@ -110,6 +113,11 @@ void CreateChannel(PlatformHandle* local_endpoint,
+   }
+ 
+   PCHECK(remote_endpoint->is_valid());
++  if (broker) {
++    DWORD read_mode = PIPE_READMODE_MESSAGE;
++    PCHECK(::SetNamedPipeHandleState(remote_endpoint->GetHandle().get(), &read_mode,
++                                     nullptr, nullptr));
++  }
+ 
+   // Since a client has connected, ConnectNamedPipe() should return zero and
+   // GetLastError() should return ERROR_PIPE_CONNECTED.
+@@ -168,10 +176,20 @@ void CreateChannel(PlatformHandle* local_endpoint,
+ 
+ }  // namespace
+ 
++#if BUILDFLAG(IS_WIN)
++PlatformChannel::PlatformChannel() : PlatformChannel(Mode::kDefault) {}
++
++PlatformChannel::PlatformChannel(Mode mode) {
++#else
+ PlatformChannel::PlatformChannel() {
++#endif
+   PlatformHandle local_handle;
+   PlatformHandle remote_handle;
++#if BUILDFLAG(IS_WIN)
++  CreateChannel(&local_handle, &remote_handle, mode);
++#else
+   CreateChannel(&local_handle, &remote_handle);
++#endif
+   local_endpoint_ = PlatformChannelEndpoint(std::move(local_handle));
+   remote_endpoint_ = PlatformChannelEndpoint(std::move(remote_handle));
+ }
+diff --git a/mojo/public/cpp/platform/platform_channel.h b/mojo/public/cpp/platform/platform_channel.h
+index cbe2b810bd17c7b0e7fc10b1d5dbd55405a709e9..1383d61eafe557463926bdd7b3eee1681594554b 100644
+--- a/mojo/public/cpp/platform/platform_channel.h
++++ b/mojo/public/cpp/platform/platform_channel.h
+@@ -45,6 +45,13 @@ class COMPONENT_EXPORT(MOJO_CPP_PLATFORM) PlatformChannel {
+   PlatformChannel& operator=(PlatformChannel&& other);
+   ~PlatformChannel();
+ 
++#if BUILDFLAG(IS_WIN)
++  // Broker clients use synchronous message-mode I/O. Transferred endpoints
++  // are byte pipes created non-inheritable in the broker.
++  enum class Mode { kDefault, kBroker, kBrokerTransfer };
++  explicit PlatformChannel(Mode mode);
++#endif
++
+   const PlatformChannelEndpoint& local_endpoint() const {
+     return local_endpoint_;
+   }

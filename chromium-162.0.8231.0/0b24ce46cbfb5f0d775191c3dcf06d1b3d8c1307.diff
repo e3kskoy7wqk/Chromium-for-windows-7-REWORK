@@ -1,0 +1,38 @@
+diff --git a/chrome/common/chrome_paths.cc b/chrome/common/chrome_paths.cc
+index a7aa254e4e58e..5a02d5a00b111 100644
+--- a/chrome/common/chrome_paths.cc
++++ b/chrome/common/chrome_paths.cc
+@@ -544,6 +544,20 @@ bool IsConfirmedNonDefaultUserDataDirectory(
+     return false;
+   }
+ #if BUILDFLAG(IS_WIN)
++typedef BOOL (WINAPI *pfnGetFileInformationByHandleEx)(
++        HANDLE                    hFile,
++        FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
++        LPVOID                    lpFileInformation,
++        DWORD                     dwBufferSize
++);
++static pfnGetFileInformationByHandleEx pGetFileInformationByHandleEx = NULL;
++
++    pGetFileInformationByHandleEx = (pfnGetFileInformationByHandleEx)
++        GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
++                "GetFileInformationByHandleEx");
++  if (!pGetFileInformationByHandleEx) {
++    return false;
++  }
+   base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+                                                 base::BlockingType::MAY_BLOCK);
+   constexpr uint32_t kOpenDirectory =
+@@ -560,10 +574,10 @@ bool IsConfirmedNonDefaultUserDataDirectory(
+ 
+   FILE_ID_INFO actual_id = {};
+   FILE_ID_INFO default_id = {};
+-  const bool got_actual_id = ::GetFileInformationByHandleEx(
++  const bool got_actual_id = pGetFileInformationByHandleEx(
+       actual_dir.GetPlatformFile(), FileIdInfo, &actual_id, sizeof(actual_id));
+   const bool got_default_id =
+-      ::GetFileInformationByHandleEx(default_dir.GetPlatformFile(), FileIdInfo,
++      pGetFileInformationByHandleEx(default_dir.GetPlatformFile(), FileIdInfo,
+                                      &default_id, sizeof(default_id));
+   const auto is_zero_id = [](const FILE_ID_INFO& info) {
+     return std::ranges::all_of(info.FileId.Identifier,

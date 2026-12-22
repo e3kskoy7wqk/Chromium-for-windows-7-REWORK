@@ -1,0 +1,1 @@
+[Download] Guard BaseFile::Open against Windows leaf symlinks    2026/12/10 3:49:46    f034502f9b7af01157841846b4c856f6182b77dd

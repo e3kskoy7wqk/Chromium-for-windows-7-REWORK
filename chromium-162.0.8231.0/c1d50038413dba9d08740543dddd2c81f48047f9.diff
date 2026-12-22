@@ -1,0 +1,88 @@
+diff --git a/chrome/browser/notifications/notification_platform_bridge_delegator.cc b/chrome/browser/notifications/notification_platform_bridge_delegator.cc
+index aaa354973fff6..750e35b387224 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_delegator.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_delegator.cc
+@@ -12,7 +12,6 @@
+ 
+ #include "base/barrier_closure.h"
+ #include "base/check.h"
+-#include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "build/build_config.h"
+@@ -31,6 +30,10 @@
+ #include "chrome/browser/notifications/profile_notification.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++#include "chrome/browser/notifications/notification_platform_bridge_win.h"
++#endif
++
+ namespace {
+ 
+ // Returns if the current platform has system notifications enabled.
+@@ -39,7 +42,10 @@ namespace {
+ //   * Android, Chrome OS
+ //     Always uses system notifications.
+ //
+-//   * Mac OS X, Linux, Windows
++//   * Windows before 10 RS4 (incl. Win8 & Win7)
++//     Always uses message center.
++//
++//   * Mac OS X, Linux, Windows 10 RS4+
+ //     Uses system notifications by default, but can fall back to the message
+ //     center if features::kNativeNotifications is disabled or initialization
+ //     fails. Linux additionally checks if prefs::kAllowSystemNotifications is
+@@ -50,6 +56,8 @@ namespace {
+ bool SystemNotificationsEnabled(Profile* profile) {
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+   return true;
++#elif BUILDFLAG(IS_WIN)
++  return NotificationPlatformBridgeWin::SystemNotificationEnabled();
+ #else
+ #if BUILDFLAG(IS_LINUX)
+   if (profile) {
+diff --git a/chrome/browser/notifications/notification_platform_bridge_win.cc b/chrome/browser/notifications/notification_platform_bridge_win.cc
+index 557a2904fd338..9648cd6b96942 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_win.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_win.cc
+@@ -38,6 +38,7 @@
+ #include "base/win/scoped_hstring.h"
+ #include "base/win/scoped_winrt_initializer.h"
+ #include "base/win/shortcut.h"
++#include "base/win/windows_version.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/notifications/notification_common.h"
+ #include "chrome/browser/notifications/notification_display_service_impl.h"
+@@ -1190,6 +1191,17 @@ bool NotificationPlatformBridgeWin::HandleActivation(
+   return true;
+ }
+ 
++// static
++bool NotificationPlatformBridgeWin::SystemNotificationEnabled() {
++  // There was a Microsoft bug in Windows 10 prior to build 17134 (i.e.,
++  // Version::WIN10_RS4), causing endless loops in displaying
++  // notifications. It significantly amplified the memory and CPU usage.
++  // Therefore, we enable Windows 10 system notification only for build 17134
++  // and later. See crbug.com/41412934 and crbug.com/41410683 for more details.
++  return base::win::GetVersion() >= base::win::Version::WIN10_RS4 &&
++         base::FeatureList::IsEnabled(features::kNativeNotifications);
++}
++
+ void NotificationPlatformBridgeWin::ForwardHandleEventForTesting(
+     NotificationOperation operation,
+     winui::Notifications::IToastNotification* notification,
+diff --git a/chrome/browser/notifications/notification_platform_bridge_win.h b/chrome/browser/notifications/notification_platform_bridge_win.h
+index a9a2dd8964675..4d14fb71d9ba9 100644
+--- a/chrome/browser/notifications/notification_platform_bridge_win.h
++++ b/chrome/browser/notifications/notification_platform_bridge_win.h
+@@ -55,6 +55,9 @@ class NotificationPlatformBridgeWin : public NotificationPlatformBridge {
+   // notification-launch-id switch.
+   static bool HandleActivation(const base::CommandLine& command_line);
+ 
++  // Checks if system notifications are enabled.
++  static bool SystemNotificationEnabled();
++
+   // Struct used to build the key to identify the notifications.
+   struct NotificationKeyType {
+     std::string profile_id;

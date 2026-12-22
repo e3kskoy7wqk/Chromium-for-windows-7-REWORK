@@ -1,0 +1,197 @@
+diff --git a/third_party/angle/src/compiler.gni b/third_party/angle/src/compiler.gni
+index 13c9e3b03d..c4bffb73ab 100644
+--- a/third_party/angle/src/compiler.gni
++++ b/third_party/angle/src/compiler.gni
+@@ -302,6 +302,8 @@ angle_translator_hlsl_sources = [
+   "src/compiler/translator/tree_ops/hlsl/RecordUniformBlocksWithLargeArrayMember.h",
+   "src/compiler/translator/tree_ops/hlsl/RemoveSwitchFallThrough.cpp",
+   "src/compiler/translator/tree_ops/hlsl/RemoveSwitchFallThrough.h",
++  "src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.cpp",
++  "src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.h",
+   "src/compiler/translator/tree_ops/hlsl/RewriteUnaryMinusOperatorInt.cpp",
+   "src/compiler/translator/tree_ops/hlsl/RewriteUnaryMinusOperatorInt.h",
+   "src/compiler/translator/tree_ops/hlsl/SeparateArrayConstructorStatements.cpp",
+diff --git a/third_party/angle/src/compiler/translator/hlsl/TranslatorHLSL.cpp b/third_party/angle/src/compiler/translator/hlsl/TranslatorHLSL.cpp
+index 3eb3e941d5..581dda2100 100644
+--- a/third_party/angle/src/compiler/translator/hlsl/TranslatorHLSL.cpp
++++ b/third_party/angle/src/compiler/translator/hlsl/TranslatorHLSL.cpp
+@@ -19,6 +19,7 @@
+ #include "compiler/translator/tree_ops/hlsl/BreakVariableAliasingInInnerLoops.h"
+ #include "compiler/translator/tree_ops/hlsl/ExpandIntegerPowExpressions.h"
+ #include "compiler/translator/tree_ops/hlsl/RecordUniformBlocksWithLargeArrayMember.h"
++#include "compiler/translator/tree_ops/hlsl/RewriteElseBlocks.h"
+ #include "compiler/translator/tree_ops/hlsl/RewriteUnaryMinusOperatorInt.h"
+ #include "compiler/translator/tree_ops/hlsl/SeparateArrayConstructorStatements.h"
+ #include "compiler/translator/tree_ops/hlsl/SeparateArrayInitialization.h"
+diff --git a/third_party/angle/src/compiler/translator/tree_ops/RemoveDynamicIndexing.cpp b/third_party/angle/src/compiler/translator/tree_ops/RemoveDynamicIndexing.cpp
+index 7c25150e1f..f5c08aa709 100644
+--- a/third_party/angle/src/compiler/translator/tree_ops/RemoveDynamicIndexing.cpp
++++ b/third_party/angle/src/compiler/translator/tree_ops/RemoveDynamicIndexing.cpp
+@@ -165,6 +165,7 @@ const TType *GetBaseType(const TType &type, bool write)
+ //    }
+ //    base[1] = value;
+ // }
++// Note that else is not used in above functions to avoid the RewriteElseBlocks transformation.
+ TIntermFunctionDefinition *GetIndexFunctionDefinition(const TType &type,
+                                                       bool write,
+                                                       const TFunction &func,
+diff --git a/third_party/angle/src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.cpp b/third_party/angle/src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.cpp
+new file mode 100644
+index 0000000000..1fa2530977
+--- /dev/null
++++ b/third_party/angle/src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.cpp
+@@ -0,0 +1,121 @@
++//
++// Copyright 2014 The ANGLE Project Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// RewriteElseBlocks.cpp: Implementation for tree transform to change
++//   all if-else blocks to if-if blocks.
++//
++
++#include "compiler/translator/tree_ops/hlsl/RewriteElseBlocks.h"
++
++#include "compiler/translator/Compiler.h"
++#include "compiler/translator/IntermNode.h"
++#include "compiler/translator/SymbolTable.h"
++#include "compiler/translator/tree_util/IntermNode_util.h"
++#include "compiler/translator/tree_util/NodeSearch.h"
++
++namespace sh
++{
++
++namespace
++{
++
++class ElseBlockRewriter : public TIntermTraverser
++{
++  public:
++    ElseBlockRewriter(TSymbolTable *symbolTable);
++
++  protected:
++    bool visitFunctionDefinition(Visit visit, TIntermFunctionDefinition *aggregate) override;
++    bool visitBlock(Visit visit, TIntermBlock *block) override;
++
++  private:
++    TIntermNode *rewriteIfElse(TIntermIfElse *ifElse) const;
++
++    const TType *mFunctionType;
++};
++
++ElseBlockRewriter::ElseBlockRewriter(TSymbolTable *symbolTable)
++    : TIntermTraverser(true, false, true, symbolTable), mFunctionType(nullptr)
++{}
++
++bool ElseBlockRewriter::visitFunctionDefinition(Visit visit, TIntermFunctionDefinition *node)
++{
++    // Store the current function context (see comment below)
++    mFunctionType = ((visit == PreVisit) ? &node->getFunctionPrototype()->getType() : nullptr);
++    return true;
++}
++
++bool ElseBlockRewriter::visitBlock(Visit visit, TIntermBlock *node)
++{
++    if (visit == PostVisit)
++    {
++        for (TIntermNode *&statement : *node->getSequence())
++        {
++            TIntermIfElse *ifElse = statement->getAsIfElseNode();
++            if (ifElse && ifElse->getFalseBlock() != nullptr)
++            {
++                statement = rewriteIfElse(ifElse);
++            }
++        }
++    }
++    return true;
++}
++
++TIntermNode *ElseBlockRewriter::rewriteIfElse(TIntermIfElse *ifElse) const
++{
++    ASSERT(ifElse != nullptr);
++
++    TIntermDeclaration *storeCondition = nullptr;
++    TVariable *conditionVariable =
++        DeclareTempVariable(mSymbolTable, ifElse->getCondition(), EvqTemporary, &storeCondition);
++
++    TIntermBlock *falseBlock = nullptr;
++
++    TType boolType(EbtBool, EbpUndefined, EvqTemporary);
++
++    if (ifElse->getFalseBlock())
++    {
++        TIntermBlock *negatedElse = nullptr;
++        // crbug.com/346463
++        // D3D generates error messages claiming a function has no return value, when rewriting
++        // an if-else clause that returns something non-void in a function. By appending mock
++        // returns (that are unreachable) we can silence this compile error.
++        if (mFunctionType && mFunctionType->getBasicType() != EbtVoid)
++        {
++            TIntermNode *returnNode = new TIntermBranch(EOpReturn, CreateZeroNode(*mFunctionType));
++            negatedElse             = new TIntermBlock();
++            negatedElse->appendStatement(returnNode);
++        }
++
++        TIntermSymbol *conditionSymbolElse = CreateTempSymbolNode(conditionVariable);
++        TIntermUnary *negatedCondition =
++            new TIntermUnary(EOpLogicalNot, conditionSymbolElse, nullptr);
++        TIntermIfElse *falseIfElse =
++            new TIntermIfElse(negatedCondition, ifElse->getFalseBlock(), negatedElse);
++        falseBlock = EnsureBlock(falseIfElse);
++    }
++
++    TIntermSymbol *conditionSymbolSel = CreateTempSymbolNode(conditionVariable);
++    TIntermIfElse *newIfElse =
++        new TIntermIfElse(conditionSymbolSel, ifElse->getTrueBlock(), falseBlock);
++
++    TIntermBlock *block = new TIntermBlock();
++    block->getSequence()->push_back(storeCondition);
++    block->getSequence()->push_back(newIfElse);
++
++    return block;
++}
++
++}  // anonymous namespace
++
++bool RewriteElseBlocks(TCompiler *compiler, TIntermNode *node, TSymbolTable *symbolTable)
++{
++    ElseBlockRewriter rewriter(symbolTable);
++    node->traverse(&rewriter);
++
++    return compiler->validateAST(node);
++}
++
++}  // namespace sh
+diff --git a/third_party/angle/src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.h b/third_party/angle/src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.h
+new file mode 100644
+index 0000000000..caec3fc73f
+--- /dev/null
++++ b/third_party/angle/src/compiler/translator/tree_ops/hlsl/RewriteElseBlocks.h
+@@ -0,0 +1,27 @@
++//
++// Copyright 2014 The ANGLE Project Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// RewriteElseBlocks.h: Prototype for tree transform to change
++//   all if-else blocks to if-if blocks.
++//
++
++#ifndef COMPILER_TRANSLATOR_TREEOPS_HLSL_REWRITEELSEBLOCKS_H_
++#define COMPILER_TRANSLATOR_TREEOPS_HLSL_REWRITEELSEBLOCKS_H_
++
++#include "common/angleutils.h"
++
++namespace sh
++{
++
++class TCompiler;
++class TIntermNode;
++class TSymbolTable;
++
++[[nodiscard]] bool RewriteElseBlocks(TCompiler *compiler,
++                                     TIntermNode *node,
++                                     TSymbolTable *symbolTable);
++}  // namespace sh
++
++#endif  // COMPILER_TRANSLATOR_TREEOPS_HLSL_REWRITEELSEBLOCKS_H_

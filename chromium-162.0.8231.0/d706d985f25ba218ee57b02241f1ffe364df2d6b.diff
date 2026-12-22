@@ -1,0 +1,367 @@
+diff --git a/components/download/internal/common/download_utils.cc b/components/download/internal/common/download_utils.cc
+index 43da03a9c1395..f448ef2bd0510 100644
+--- a/components/download/internal/common/download_utils.cc
++++ b/components/download/internal/common/download_utils.cc
+@@ -54,6 +54,108 @@
+ #elif BUILDFLAG(IS_WIN)
+ #include <windows.h>
+ 
++#pragma comment(lib, "ntdll.lib")
++
++#define NT_SUCCESS(Status) ((NTSTATUS)(Status) >= 0)
++//
++// NT Status defs, macros (from ntstatus.h in NT project)
++//
++typedef LONG NTSTATUS;
++#define STATUS_SUCCESS                   ((NTSTATUS)0x00000000L)
++#define STATUS_NOT_IMPLEMENTED           ((NTSTATUS)0xC0000002L)
++#define STATUS_INSUFFICIENT_RESOURCES    ((NTSTATUS)0xC000009AL)
++
++
++typedef struct _IO_STATUS_BLOCK {
++    union {
++        NTSTATUS Status;
++        PVOID Pointer;
++    };
++
++    ULONG_PTR Information;
++} IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
++
++// begin_ntddk begin_wdm begin_nthal
++//
++// Define the file information class values
++//
++// WARNING:  The order of the following values are assumed by the I/O system.
++//           Any changes made here should be reflected there as well.
++//
++
++typedef enum _FILE_INFORMATION_CLASS {
++// end_wdm
++    FileDirectoryInformation         = 1,
++    FileFullDirectoryInformation,   // 2
++    FileBothDirectoryInformation,   // 3
++    FileBasicInformation,           // 4  wdm
++    FileStandardInformation,        // 5  wdm
++    FileInternalInformation,        // 6
++    FileEaInformation,              // 7
++    FileAccessInformation,          // 8
++    FileNameInformation,            // 9
++    FileRenameInformation,          // 10
++    FileLinkInformation,            // 11
++    FileNamesInformation,           // 12
++    FileDispositionInformation,     // 13
++    FilePositionInformation,        // 14 wdm
++    FileFullEaInformation,          // 15
++    FileModeInformation,            // 16
++    FileAlignmentInformation,       // 17
++    FileAllInformation,             // 18
++    FileAllocationInformation,      // 19
++    FileEndOfFileInformation,       // 20 wdm
++    FileAlternateNameInformation,   // 21
++    FileStreamInformation,          // 22
++    FilePipeInformation,            // 23
++    FilePipeLocalInformation,       // 24
++    FilePipeRemoteInformation,      // 25
++    FileMailslotQueryInformation,   // 26
++    FileMailslotSetInformation,     // 27
++    FileCompressionInformation,     // 28
++    FileObjectIdInformation,        // 29
++    FileCompletionInformation,      // 30
++    FileMoveClusterInformation,     // 31
++    FileQuotaInformation,           // 32
++    FileReparsePointInformation,    // 33
++    FileNetworkOpenInformation,     // 34
++    FileAttributeTagInformation,    // 35
++    FileTrackingInformation,        // 36
++    FileIdBothDirectoryInformation, // 37
++    FileIdFullDirectoryInformation, // 38
++    FileValidDataLengthInformation, // 39
++    FileShortNameInformation,       // 40
++    FileMaximumInformation
++// begin_wdm
++} FILE_INFORMATION_CLASS, *PFILE_INFORMATION_CLASS;
++
++typedef struct _FILE_DISPOSITION_INFORMATION {                  // ntddk nthal
++    BOOLEAN DeleteFile;                                         // ntddk nthal
++} FILE_DISPOSITION_INFORMATION, *PFILE_DISPOSITION_INFORMATION; // ntddk nthal
++                                                                // ntddk nthal
++extern "C"
++NTSTATUS
++NTAPI
++NtQueryInformationFile(
++    IN HANDLE FileHandle,
++    OUT PIO_STATUS_BLOCK IoStatusBlock,
++    OUT PVOID FileInformation,
++    IN ULONG Length,
++    IN FILE_INFORMATION_CLASS FileInformationClass
++    );
++
++
++extern "C"
++NTSTATUS
++NTAPI
++NtSetInformationFile(
++    IN HANDLE FileHandle,
++    OUT PIO_STATUS_BLOCK IoStatusBlock,
++    IN PVOID FileInformation,
++    IN ULONG Length,
++    IN FILE_INFORMATION_CLASS FileInformationClass
++    );
++
+ #include "base/location.h"
+ #include "base/threading/scoped_blocking_call.h"
+ #include "base/win/scoped_handle.h"
+@@ -141,9 +243,13 @@ bool DeleteDownloadedFileWin(const base::FilePath& path) {
+             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+             nullptr));
+         FILE_BASIC_INFO attr_info = {};
++    IO_STATUS_BLOCK IoStatusBlock;
+         if (attr_handle.is_valid() &&
+-            ::GetFileInformationByHandleEx(attr_handle.get(), FileBasicInfo,
+-                                           &attr_info, sizeof(attr_info)) &&
++            NT_SUCCESS(NtQueryInformationFile(attr_handle.get(),
++                                                      &IoStatusBlock,
++                                                      &attr_info,
++                                                      sizeof(attr_info),
++                                                      FileBasicInformation)) &&
+             (attr_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+           return true;
+         }
+@@ -153,8 +259,12 @@ bool DeleteDownloadedFileWin(const base::FilePath& path) {
+   }
+ 
+   FILE_BASIC_INFO basic_info = {};
+-  if (!::GetFileInformationByHandleEx(handle.get(), FileBasicInfo, &basic_info,
+-                                      sizeof(basic_info))) {
++    IO_STATUS_BLOCK IoStatusBlock;
++  if (!NT_SUCCESS(NtQueryInformationFile(handle.get(),
++                                                      &IoStatusBlock,
++                                                      &basic_info,
++                                                      sizeof(basic_info),
++                                                      FileBasicInformation))) {
+     return false;
+   }
+   // Make sure we only delete files.
+@@ -168,12 +278,15 @@ bool DeleteDownloadedFileWin(const base::FilePath& path) {
+     if (update_info.FileAttributes == 0) {
+       update_info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+     }
+-    ::SetFileInformationByHandle(handle.get(), FileBasicInfo, &update_info,
+-                                 sizeof(update_info));
++    NtSetInformationFile(handle.get(), &IoStatusBlock, &update_info,
++                                 sizeof(update_info), FileBasicInformation);
+   }
+   FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+-  return ::SetFileInformationByHandle(handle.get(), FileDispositionInfo,
+-                                      &disposition, sizeof(disposition)) != 0;
++  return NT_SUCCESS(NtSetInformationFile( handle.get(),
++                                       &IoStatusBlock,
++                                       &disposition,
++                                       sizeof(FILE_DISPOSITION_INFORMATION),
++                                       FileDispositionInformation));
+ }
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+diff --git a/content/browser/download/save_file_manager_win.cc b/content/browser/download/save_file_manager_win.cc
+index e5a4d057d951e..0afbf70cac8e9 100644
+--- a/content/browser/download/save_file_manager_win.cc
++++ b/content/browser/download/save_file_manager_win.cc
+@@ -49,6 +49,125 @@ using NtCreateFileFn = NTSTATUS(NTAPI*)(PHANDLE,
+ using NtSetInformationFileFn =
+     NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+ 
++//
++// Define the file information class values
++//
++// WARNING:  The order of the following values are assumed by the I/O system.
++//           Any changes made here should be reflected there as well.
++//
++
++typedef enum _FILE_INFORMATION_CLASS {
++
++    FileDirectoryInformation         = 1,
++    FileFullDirectoryInformation,   // 2
++    FileBothDirectoryInformation,   // 3
++    FileBasicInformation,           // 4  wdm
++    FileStandardInformation,        // 5  wdm
++    FileInternalInformation,        // 6
++    FileEaInformation,              // 7
++    FileAccessInformation,          // 8
++    FileNameInformation,            // 9
++    FileRenameInformation,          // 10
++    FileLinkInformation,            // 11
++    FileNamesInformation,           // 12
++    FileDispositionInformation,     // 13
++    FilePositionInformation,        // 14 wdm
++    FileFullEaInformation,          // 15
++    FileModeInformation,            // 16
++    FileAlignmentInformation,       // 17
++    FileAllInformation,             // 18
++    FileAllocationInformation,      // 19
++    FileEndOfFileInformation,       // 20 wdm
++    FileAlternateNameInformation,   // 21
++    FileStreamInformation,          // 22
++    FilePipeInformation,            // 23
++    FilePipeLocalInformation,       // 24
++    FilePipeRemoteInformation,      // 25
++    FileMailslotQueryInformation,   // 26
++    FileMailslotSetInformation,     // 27
++    FileCompressionInformation,     // 28
++    FileObjectIdInformation,        // 29
++    FileCompletionInformation,      // 30
++    FileMoveClusterInformation,     // 31
++    FileQuotaInformation,           // 32
++    FileReparsePointInformation,    // 33
++    FileNetworkOpenInformation,     // 34
++    FileAttributeTagInformation,    // 35
++    FileTrackingInformation,        // 36
++    FileIdBothDirectoryInformation, // 37
++    FileIdFullDirectoryInformation, // 38
++    FileValidDataLengthInformation, // 39
++    FileShortNameInformation,       // 40
++    FileMaximumInformation
++
++} FILE_INFORMATION_CLASS, *PFILE_INFORMATION_CLASS;
++
++typedef struct _FILE_DISPOSITION_INFORMATION {                  // ntddk nthal
++    BOOLEAN DeleteFile;                                         // ntddk nthal
++} FILE_DISPOSITION_INFORMATION, *PFILE_DISPOSITION_INFORMATION; // ntddk nthal
++                                                                // ntddk nthal
++//
++// Define the file system information class values
++//
++// WARNING:  The order of the following values are assumed by the I/O system.
++//           Any changes made here should be reflected there as well.
++
++typedef enum _FSINFOCLASS {
++    FileFsVolumeInformation       = 1,
++    FileFsLabelInformation,      // 2
++    FileFsSizeInformation,       // 3
++    FileFsDeviceInformation,     // 4
++    FileFsAttributeInformation,  // 5
++    FileFsControlInformation,    // 6
++    FileFsFullSizeInformation,   // 7
++    FileFsObjectIdInformation,   // 8
++    FileFsDriverPathInformation, // 9
++    FileFsMaximumInformation
++} FS_INFORMATION_CLASS, *PFS_INFORMATION_CLASS;
++
++typedef struct _FILE_FS_ATTRIBUTE_INFORMATION {
++    ULONG FileSystemAttributes;
++    LONG MaximumComponentNameLength;
++    ULONG FileSystemNameLength;
++    WCHAR FileSystemName[1];
++} FILE_FS_ATTRIBUTE_INFORMATION, *PFILE_FS_ATTRIBUTE_INFORMATION;
++
++extern "C"
++NTSYSCALLAPI
++NTSTATUS
++NTAPI
++NtQueryInformationFile(
++    IN HANDLE FileHandle,
++    OUT PIO_STATUS_BLOCK IoStatusBlock,
++    OUT PVOID FileInformation,
++    IN ULONG Length,
++    IN FILE_INFORMATION_CLASS FileInformationClass
++    );
++
++extern "C"
++NTSYSCALLAPI
++NTSTATUS
++NTAPI
++NtQueryVolumeInformationFile(
++    IN HANDLE FileHandle,
++    OUT PIO_STATUS_BLOCK IoStatusBlock,
++    OUT PVOID FsInformation,
++    IN ULONG Length,
++    IN FS_INFORMATION_CLASS FsInformationClass
++    );
++
++extern "C"
++NTSYSCALLAPI
++NTSTATUS
++NTAPI
++NtSetInformationFile(
++    IN HANDLE FileHandle,
++    OUT PIO_STATUS_BLOCK IoStatusBlock,
++    IN PVOID FileInformation,
++    IN ULONG Length,
++    IN FILE_INFORMATION_CLASS FileInformationClass
++    );
++
+ NtCreateFileFn GetNtCreateFile() {
+   static const auto fn = reinterpret_cast<NtCreateFileFn>(
+       ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+@@ -75,9 +194,16 @@ bool IsSafeDiskHandleWin(HANDLE handle, bool expect_directory) {
+     return false;
+   }
+   FILE_ATTRIBUTE_TAG_INFO tag_info = {};
+-  if (!::GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag_info,
+-                                      sizeof(tag_info))) {
+-    const DWORD err = ::GetLastError();
++    NTSTATUS Status;
++    IO_STATUS_BLOCK IoStatusBlock;
++    Status = NtQueryInformationFile(handle,
++                                    &IoStatusBlock,
++                                    &tag_info,
++                                    sizeof(tag_info),
++                                    FileAttributeTagInformation);
++    
++  if (!NT_SUCCESS(Status)) {
++    const DWORD err = RtlNtStatusToDosError(Status);
+     if (err != ERROR_INVALID_FUNCTION && err != ERROR_NOT_SUPPORTED &&
+         err != ERROR_INVALID_PARAMETER) {
+       return false;
+@@ -276,8 +402,9 @@ void ResetFileDaclToInheritWin(HANDLE handle, HANDLE dest_dir_handle) {
+ 
+ void MarkHandleForDeletionWin(HANDLE handle) {
+   FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+-  ::SetFileInformationByHandle(handle, FileDispositionInfo, &disposition,
+-                               sizeof(disposition));
++    IO_STATUS_BLOCK iostatus;
++  NtSetInformationFile(handle, &iostatus, &disposition,
++                               sizeof(disposition), FileDispositionInformation);
+ }
+ 
+ bool CopyHandleContentsWin(HANDLE src_handle, HANDLE dst_handle) {
+@@ -322,11 +449,22 @@ bool IsUnsupportedAdsStatusWin(NTSTATUS status) {
+ 
+ bool VolumeSupportsNamedStreamsWin(HANDLE handle) {
+   DWORD fs_flags = 0;
+-  if (!::GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr,
+-                                       &fs_flags, nullptr, 0)) {
++const size_t   MaxLabelLength = 1024;
++
++    const size_t   length = sizeof(FILE_FS_ATTRIBUTE_INFORMATION) + MaxLabelLength;
++    // The buffer for FileFsVolumeInformation must be quadword-aligned.
++
++    LONGLONG                        info_buf[length/sizeof(LONGLONG) + 1];
++    PFILE_FS_ATTRIBUTE_INFORMATION     info;
++
++    IO_STATUS_BLOCK                 status_block;
++    info = (PFILE_FS_ATTRIBUTE_INFORMATION) info_buf;
++
++  if (!NT_SUCCESS(NtQueryVolumeInformationFile(handle, &status_block,
++                    info, length, FileFsAttributeInformation))) {
+     return true;
+   }
+-  return (fs_flags & FILE_NAMED_STREAMS) != 0;
++  return (info->FileSystemAttributes & FILE_NAMED_STREAMS) != 0;
+ }
+ 
+ // Copies the `:Zone.Identifier` (Mark of the Web) Alternate Data Stream from
+@@ -472,8 +610,12 @@ bool IsUnsafeSaveDestinationWin(const base::FilePath& path) {
+   }
+ 
+   FILE_ATTRIBUTE_TAG_INFO tag_info = {};
+-  if (!::GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo,
+-                                      &tag_info, sizeof(tag_info))) {
++    IO_STATUS_BLOCK IoStatusBlock;
++  if (!NT_SUCCESS(NtQueryInformationFile(handle.get(),
++                                                      &IoStatusBlock,
++                                                      &tag_info,
++                                                      sizeof(tag_info),
++                                                      FileAttributeTagInformation))) {
+     return true;
+   }
+   return IsReparseTagNameSurrogate(tag_info.ReparseTag);

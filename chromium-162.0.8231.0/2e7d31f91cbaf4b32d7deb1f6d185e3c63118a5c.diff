@@ -1,0 +1,607 @@
+diff --git a/sandbox/win/src/app_container_test.cc b/sandbox/win/src/app_container_test.cc
+index 5af5d08f5b119..ff89aa77d5bd7 100644
+--- a/sandbox/win/src/app_container_test.cc
++++ b/sandbox/win/src/app_container_test.cc
+@@ -37,6 +37,7 @@
+ #include "base/win/security_descriptor.h"
+ #include "base/win/sid.h"
+ #include "base/win/win_util.h"
++#include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "crypto/obsolete/sha1.h"
+ #include "sandbox/features.h"
+@@ -298,12 +299,22 @@ TEST_F(AppContainerTest, CheckIncompatibleOptions) {
+   EXPECT_EQ(SBOX_ERROR_BAD_PARAMS,
+             policy_->GetConfig()->SetLowBox(kAppContainerSid));
+ 
+-  EXPECT_EQ(MITIGATION_HEAP_TERMINATE,
++  MitigationFlags expected_mitigations = 0;
++  MitigationFlags expected_delayed = MITIGATION_HEAP_TERMINATE;
++  sandbox::ResultCode expected_result = SBOX_ERROR_BAD_PARAMS;
++
++  if (base::win::GetVersion() >= base::win::Version::WIN10_RS5) {
++    expected_mitigations = MITIGATION_HEAP_TERMINATE;
++    expected_delayed = 0;
++    expected_result = SBOX_ALL_OK;
++  }
++
++  EXPECT_EQ(expected_mitigations,
+             policy_->GetConfig()->GetProcessMitigations());
+-  EXPECT_EQ(MitigationFlags{0},
++  EXPECT_EQ(expected_delayed,
+             policy_->GetConfig()->GetDelayedProcessMitigations());
+-  EXPECT_EQ(SBOX_ALL_OK, policy_->GetConfig()->SetProcessMitigations(
+-                             MITIGATION_HEAP_TERMINATE));
++  EXPECT_EQ(expected_result, policy_->GetConfig()->SetProcessMitigations(
++                                 MITIGATION_HEAP_TERMINATE));
+ }
+ 
+ TEST_F(AppContainerTest, NoCapabilities) {
+diff --git a/sandbox/win/src/broker_services.cc b/sandbox/win/src/broker_services.cc
+index 553e5babe6e90..64f1384a5c26d 100644
+--- a/sandbox/win/src/broker_services.cc
++++ b/sandbox/win/src/broker_services.cc
+@@ -19,6 +19,7 @@
+ #include "base/win/access_token.h"
+ #include "base/win/current_module.h"
+ #include "base/win/scoped_handle.h"
++#include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "sandbox/win/src/app_container.h"
+ #include "sandbox/win/src/process_mitigations.h"
+@@ -559,7 +560,8 @@ BrokerServicesBase::PreSpawnTarget(PolicyBase* policy_base) {
+   if (config_base->GetEnvironmentFiltered()) {
+     startup_info->SetEnvironment(CreateFilteredEnvironment());
+   }
+-  if (config_base->GetJobLevel() <= JobLevel::kLimitedUser) {
++  if (base::win::GetVersion() >= base::win::Version::WIN10_TH2 &&
++      config_base->GetJobLevel() <= JobLevel::kLimitedUser) {
+     startup_info->SetRestrictChildProcessCreation(true);
+   }
+ 
+diff --git a/sandbox/win/src/process_mitigations.cc b/sandbox/win/src/process_mitigations.cc
+index ee8c976d6d09a..38ae75ee7b2b9 100644
+--- a/sandbox/win/src/process_mitigations.cc
++++ b/sandbox/win/src/process_mitigations.cc
+@@ -52,9 +52,15 @@ const ULONG64* GetSupportedMitigations() {
+ 
+   // This static variable will only be initialized once.
+   if (!mitigations[0] && !mitigations[1]) {
++    // NOTE: the two-element-sized input array is only supported on >= Win10
++    // RS2. If an earlier version, the second element will be left 0.
++    size_t mits_size =
++        (base::win::GetVersion() >= base::win::Version::WIN10_RS2)
++            ? (sizeof(mitigations[0]) * 2)
++            : sizeof(mitigations[0]);
+     if (!::GetProcessMitigationPolicy(::GetCurrentProcess(),
+                                       ProcessMitigationOptionsMask,
+-                                      &mitigations, sizeof(mitigations))) {
++                                      &mitigations, mits_size)) {
+       NOTREACHED();
+     }
+   }
+@@ -93,6 +99,8 @@ bool ApplyProcessMitigationsToCurrentProcess(MitigationFlags starting_flags,
+   if (combined_flags == starting_flags)
+     return true;
+ 
++  base::win::Version version = base::win::GetVersion();
++
+   if (flags & MITIGATION_DLL_SEARCH_ORDER) {
+ #if defined(COMPONENT_BUILD)
+     const DWORD directory_flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+@@ -241,6 +249,9 @@ bool ApplyProcessMitigationsToCurrentProcess(MitigationFlags starting_flags,
+     applied_flags |= MITIGATION_NONSYSTEM_FONT_DISABLE;
+   }
+ 
++  if (version < base::win::Version::WIN10_TH2)
++    return true;
++
+   // Enable binary signing policies.
+   if (flags & MITIGATION_FORCE_MS_SIGNED_BINS) {
+     PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY policy = {};
+@@ -266,7 +277,9 @@ bool ApplyProcessMitigationsToCurrentProcess(MitigationFlags starting_flags,
+       policy.NoRemoteImages = true;
+     if (combined_flags & MITIGATION_IMAGE_LOAD_NO_LOW_LABEL)
+       policy.NoLowMandatoryLabelImages = true;
+-    if (combined_flags & MITIGATION_IMAGE_LOAD_PREFER_SYS32) {
++    // PreferSystem32 is only supported on >= Anniversary.
++    if (version >= base::win::Version::WIN10_RS1 &&
++        combined_flags & MITIGATION_IMAGE_LOAD_PREFER_SYS32) {
+       policy.PreferSystem32Images = true;
+     }
+ 
+@@ -279,7 +292,11 @@ bool ApplyProcessMitigationsToCurrentProcess(MitigationFlags starting_flags,
+                                         MITIGATION_IMAGE_LOAD_PREFER_SYS32));
+   }
+ 
++  if (version < base::win::Version::WIN10_RS1)
++    return true;
++
+   // Enable dynamic code policies.
++  // Per-thread opt-out is only supported on >= Anniversary (RS1).
+   if (!IsRunning32bitEmulatedOnArm64() &&
+       (flags & MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT)) {
+     // Verify caller is not accidentally setting both mutually exclusive
+@@ -334,6 +351,9 @@ bool ApplyMitigationsToCurrentThread(MitigationFlags flags) {
+   if (!CanSetMitigationsPerThread(flags))
+     return false;
+ 
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return true;
++
+   // Enable dynamic code per-thread policies.
+   if (flags & MITIGATION_DYNAMIC_CODE_OPT_OUT_THIS_THREAD) {
+     DWORD thread_policy = THREAD_DYNAMIC_CODE_ALLOW;
+@@ -429,45 +449,57 @@ void ConvertProcessMitigationsToPolicy(MitigationFlags flags,
+         PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_ALWAYS_ON;
+   }
+ 
+-  if (flags & MITIGATION_FORCE_MS_SIGNED_BINS) {
+-    *policy_value_1 |=
+-        PROCESS_CREATION_MITIGATION_POLICY_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON;
+-  }
++  // Mitigations >= Win10 TH2:
++  //----------------------------------------------------------------------------
++  if (version >= base::win::Version::WIN10_TH2) {
++    if (flags & MITIGATION_FORCE_MS_SIGNED_BINS) {
++      *policy_value_1 |=
++          PROCESS_CREATION_MITIGATION_POLICY_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON;
++    }
+ 
+-  if (flags & MITIGATION_IMAGE_LOAD_NO_REMOTE) {
+-    *policy_value_1 |=
+-        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
+-  }
++    if (flags & MITIGATION_IMAGE_LOAD_NO_REMOTE) {
++      *policy_value_1 |=
++          PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
++    }
+ 
+-  if (flags & MITIGATION_IMAGE_LOAD_NO_LOW_LABEL) {
+-    *policy_value_1 |=
+-        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
++    if (flags & MITIGATION_IMAGE_LOAD_NO_LOW_LABEL) {
++      *policy_value_1 |=
++          PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
++    }
+   }
+ 
+-  if (flags & MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT) {
+-    *policy_value_1 |=
+-        PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON_ALLOW_OPT_OUT;
+-  }
++  // Mitigations >= Win10 RS1 ("Anniversary"):
++  //----------------------------------------------------------------------------
++  if (version >= base::win::Version::WIN10_RS1) {
++    if (flags & MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT) {
++      *policy_value_1 |=
++          PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON_ALLOW_OPT_OUT;
++    }
+ 
+-  if (flags & MITIGATION_IMAGE_LOAD_PREFER_SYS32) {
+-    *policy_value_1 |=
+-        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON;
++    if (flags & MITIGATION_IMAGE_LOAD_PREFER_SYS32) {
++      *policy_value_1 |=
++          PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON;
++    }
+   }
+ 
+-  if (flags & MITIGATION_MODULE_TAMPERING_PROTECTION) {
+-    *policy_value_2 |=
+-        PROCESS_CREATION_MITIGATION_POLICY2_MODULE_TAMPERING_PROTECTION_ALWAYS_ON;
+-  }
++  // Mitigations >= Win10 RS3 ("Fall Creator's"):
++  //----------------------------------------------------------------------------
++  if (version >= base::win::Version::WIN10_RS3) {
++    if (flags & MITIGATION_MODULE_TAMPERING_PROTECTION) {
++      *policy_value_2 |=
++          PROCESS_CREATION_MITIGATION_POLICY2_MODULE_TAMPERING_PROTECTION_ALWAYS_ON;
++    }
+ 
+-  // Note: This mitigation requires not only Win10 1709, but also the January
+-  //       2018 security updates and any applicable firmware updates from the
+-  //       OEM device manufacturer.
+-  // Note: Applying this mitigation attribute on creation will succeed, even
+-  //       if the underlying hardware does not support the implementation.
+-  //       Windows just does its best under the hood for the given hardware.
+-  if (flags & MITIGATION_RESTRICT_INDIRECT_BRANCH_PREDICTION) {
+-    *policy_value_2 |=
+-        PROCESS_CREATION_MITIGATION_POLICY2_RESTRICT_INDIRECT_BRANCH_PREDICTION_ALWAYS_ON;
++    // Note: This mitigation requires not only Win10 1709, but also the January
++    //       2018 security updates and any applicable firmware updates from the
++    //       OEM device manufacturer.
++    // Note: Applying this mitigation attribute on creation will succeed, even
++    //       if the underlying hardware does not support the implementation.
++    //       Windows just does its best under the hood for the given hardware.
++    if (flags & MITIGATION_RESTRICT_INDIRECT_BRANCH_PREDICTION) {
++      *policy_value_2 |=
++          PROCESS_CREATION_MITIGATION_POLICY2_RESTRICT_INDIRECT_BRANCH_PREDICTION_ALWAYS_ON;
++    }
+   }
+ 
+   // Mitigations >= Win10 20H1
+@@ -524,7 +556,7 @@ void ConvertProcessMitigationsToPolicy(MitigationFlags flags,
+ 
+   // Only include the second element in |size| if it is non-zero.  Else,
+   // UpdateProcThreadAttribute() will return a failure when setting policies.
+-  if (*policy_value_2) {
++  if (*policy_value_2 && version >= base::win::Version::WIN10_RS2) {
+     *size = sizeof(*policy_flags) * 2;
+   }
+ 
+@@ -570,20 +602,30 @@ bool ApplyProcessMitigationsToSuspendedProcess(HANDLE process,
+   return true;
+ }
+ 
++MitigationFlags GetAllowedPostStartupProcessMitigations() {
++  return MITIGATION_HEAP_TERMINATE |
++         MITIGATION_DEP |
++         MITIGATION_DEP_NO_ATL_THUNK |
++         MITIGATION_RELOCATE_IMAGE |
++         MITIGATION_RELOCATE_IMAGE_REQUIRED |
++         MITIGATION_BOTTOM_UP_ASLR |
++         MITIGATION_STRICT_HANDLE_CHECKS |
++         MITIGATION_EXTENSION_POINT_DISABLE |
++         MITIGATION_DLL_SEARCH_ORDER |
++         MITIGATION_HARDEN_TOKEN_IL_POLICY |
++         MITIGATION_WIN32K_DISABLE |
++         MITIGATION_DYNAMIC_CODE_DISABLE |
++         MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT |
++         MITIGATION_FORCE_MS_SIGNED_BINS |
++         MITIGATION_NONSYSTEM_FONT_DISABLE |
++         MITIGATION_IMAGE_LOAD_NO_REMOTE |
++         MITIGATION_IMAGE_LOAD_NO_LOW_LABEL |
++         MITIGATION_IMAGE_LOAD_PREFER_SYS32;
++}
++
+ bool CanSetProcessMitigationsPostStartup(MitigationFlags flags) {
+   // All of these mitigations can be enabled after startup.
+-  constexpr MitigationFlags kAllowedPostStartupProcessMitigations =
+-      MITIGATION_HEAP_TERMINATE | MITIGATION_DEP | MITIGATION_DEP_NO_ATL_THUNK |
+-      MITIGATION_RELOCATE_IMAGE | MITIGATION_RELOCATE_IMAGE_REQUIRED |
+-      MITIGATION_BOTTOM_UP_ASLR | MITIGATION_STRICT_HANDLE_CHECKS |
+-      MITIGATION_EXTENSION_POINT_DISABLE | MITIGATION_DLL_SEARCH_ORDER |
+-      MITIGATION_HARDEN_TOKEN_IL_POLICY | MITIGATION_WIN32K_DISABLE |
+-      MITIGATION_DYNAMIC_CODE_DISABLE |
+-      MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT |
+-      MITIGATION_FORCE_MS_SIGNED_BINS | MITIGATION_NONSYSTEM_FONT_DISABLE |
+-      MITIGATION_IMAGE_LOAD_NO_REMOTE | MITIGATION_IMAGE_LOAD_NO_LOW_LABEL |
+-      MITIGATION_IMAGE_LOAD_PREFER_SYS32;
+-  return !(flags & ~kAllowedPostStartupProcessMitigations);
++  return !(flags & ~GetAllowedPostStartupProcessMitigations());
+ }
+ 
+ bool CanSetProcessMitigationsPreStartup(MitigationFlags flags) {
+diff --git a/sandbox/win/src/process_mitigations.h b/sandbox/win/src/process_mitigations.h
+index 34a8948db7187..a6159f51fc010 100644
+--- a/sandbox/win/src/process_mitigations.h
++++ b/sandbox/win/src/process_mitigations.h
+@@ -57,6 +57,9 @@ void ConvertProcessMitigationsToComponentFilter(MitigationFlags flags,
+ bool ApplyProcessMitigationsToSuspendedProcess(HANDLE process,
+                                                MitigationFlags flags);
+ 
++// Returns the list of process mitigations which can be enabled post startup.
++MitigationFlags GetAllowedPostStartupProcessMitigations();
++
+ // Returns true if all the supplied flags can be set after a process starts.
+ bool CanSetProcessMitigationsPostStartup(MitigationFlags flags);
+ 
+diff --git a/sandbox/win/src/process_mitigations_dyncode_unittest.cc b/sandbox/win/src/process_mitigations_dyncode_unittest.cc
+index e823cdfbf00ff..f2a41223ff407 100644
+--- a/sandbox/win/src/process_mitigations_dyncode_unittest.cc
++++ b/sandbox/win/src/process_mitigations_dyncode_unittest.cc
+@@ -16,6 +16,7 @@
+ #include "base/strings/strcat_win.h"
+ #include "base/strings/string_number_conversions_win.h"
+ #include "base/strings/string_util.h"
++#include "base/win/windows_version.h"
+ #include "sandbox/win/src/process_mitigations.h"
+ #include "sandbox/win/src/process_mitigations_unittest.h"
+ #include "sandbox/win/src/sandbox.h"
+@@ -432,6 +433,9 @@ TEST(ProcessMitigationsTest, CheckWin81DynamicCode_TestMitigation) {
+ // MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT mitigation enables the setting
+ // on a process.
+ TEST(ProcessMitigationsTest, CheckWin10DynamicCodeOptOutPolicySuccess) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return;
++
+ // TODO(crbug.com/40559699): Windows ASan hotpatching requires dynamic code.
+ #if !defined(ADDRESS_SANITIZER)
+ //---------------------------------
+@@ -462,6 +466,9 @@ TEST(ProcessMitigationsTest, CheckWin10DynamicCodeOptOutPolicySuccess) {
+ // This test validates that we CAN meddle with dynamic code if the
+ // MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT mitigation is NOT set.
+ TEST(ProcessMitigationsTest, CheckWin10DynamicCodeOptOut_BaseCase) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return;
++
+   ScopedTestMutex mutex(hooking_dll::g_hooking_dll_mutex);
+ 
+   // Expect success, no mitigation (and therefore no thread opt-out).
+@@ -474,6 +481,9 @@ TEST(ProcessMitigationsTest, CheckWin10DynamicCodeOptOut_BaseCase) {
+ // MITIGATION_DYNAMIC_CODE_DISABLE_WITH_OPT_OUT mitigation BLOCKS meddling
+ // with dynamic code.
+ TEST(ProcessMitigationsTest, CheckWin10DynamicCodeOptOut_TestMitigation) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return;
++
+   ScopedTestMutex mutex(hooking_dll::g_hooking_dll_mutex);
+ 
+   // Expect failure, with mitigation, no thread opt-out.
+@@ -487,6 +497,9 @@ TEST(ProcessMitigationsTest, CheckWin10DynamicCodeOptOut_TestMitigation) {
+ // thread-specific opt-out ALLOWS meddling with dynamic code.
+ TEST(ProcessMitigationsTest,
+      CheckWin10DynamicCodeOptOut_TestMitigationWithOptOut) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return;
++
+   ScopedTestMutex mutex(hooking_dll::g_hooking_dll_mutex);
+ 
+   // Expect success, with mitigation, with thread opt-out.
+diff --git a/sandbox/win/src/process_mitigations_unittest.cc b/sandbox/win/src/process_mitigations_unittest.cc
+index 3ef401993ac05..9bf89d61f3056 100644
+--- a/sandbox/win/src/process_mitigations_unittest.cc
++++ b/sandbox/win/src/process_mitigations_unittest.cc
+@@ -752,6 +752,9 @@ TEST(ProcessMitigationsTest, CheckWin10NonSystemFontLockDownLoadFailure) {
+ // This test validates that setting the MITIGATION_FORCE_MS_SIGNED_BINS
+ // mitigation enables the setting on a process.
+ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicySuccessDelayed) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2)
++    return;
++
+ //---------------------------------
+ // 1) Test setting post-startup.
+ // **Only test if NOT component build, otherwise component DLLs are not signed
+@@ -776,6 +779,9 @@ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicySuccess) {
+   // AllowExtraDlls shims may run before ASAN has a chance to initialize its
+   // internal state, namely __asan_shadow_memory_dynamic_address.
+ #if !defined(ADDRESS_SANITIZER) && !defined(COMPONENT_BUILD)
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2)
++    return;
++
+   //---------------------------------
+   // 1) Test setting post-startup.
+   // **Only test if NOT component build, otherwise component DLLs are not signed
+@@ -825,6 +831,10 @@ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicyAndDllLoadFailure) {
+   // With component build we would have to allow all DLLs to load, which
+   // invalidates the test.
+ #if !defined(ADDRESS_SANITIZER) && !defined(COMPONENT_BUILD)
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2) {
++    return;
++  }
++
+   TestMsSignedLoadUnsignedDllTestRunner runner;
+   // After the sandbox is applied, the sandbox will prevent DLL loads. CIG
+   // should prevent the DLL load as well.
+@@ -845,6 +855,10 @@ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicyAndDllLoadSuccess) {
+   // AllowExtraDll shims may run before ASAN has a chance to initialize its
+   // internal state, namely __asan_shadow_memory_dynamic_address.
+ #if !defined(ADDRESS_SANITIZER) && !defined(COMPONENT_BUILD)
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2) {
++    return;
++  }
++
+   TestMsSignedLoadUnsignedDllTestRunner runner;
+   // After the sandbox is applied, the sandbox will prevent DLL loads. Validate
+   // we can load a DLL specified in AllowExtraDll before sandbox is applied.
+@@ -866,6 +880,10 @@ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicyAndDllLoadSuccess) {
+ 
+ // This test validates that AllowExtraDll can be called twice on the same DLL.
+ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicyMultipleLoads) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2) {
++    return;
++  }
++
+   base::FilePath exe_path;
+   ASSERT_TRUE(base::PathService::Get(base::DIR_EXE, &exe_path));
+   std::wstring path = exe_path.Append(hooking_dll::g_hook_dll_file).value();
+@@ -883,10 +901,11 @@ TEST(ProcessMitigationsTest, CheckWin10MsSignedPolicyMultipleLoads) {
+ 
+ //------------------------------------------------------------------------------
+ // Disable child process creation.
+-// - JobLevel <= JobLevel::kLimitedUser, which also triggers setting
++// - JobLevel <= JobLevel::kLimitedUser (on < WIN10_TH2).
++// - JobLevel <= JobLevel::kLimitedUser which also triggers setting
+ //   PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY to
+ //   PROCESS_CREATION_CHILD_PROCESS_RESTRICTED in
+-//   BrokerServicesBase::SpawnTargetAsync.
++//   BrokerServicesBase::SpawnTargetAsync (on >= WIN10_TH2).
+ //------------------------------------------------------------------------------
+ 
+ // This test validates that we can spawn a child process if
+@@ -927,7 +946,12 @@ TEST(ProcessMitigationsTest, CheckChildProcessFailure) {
+   EXPECT_TRUE(base::PathService::Get(base::DIR_SYSTEM, &cmd));
+   cmd = cmd.Append(L"calc.exe");
+ 
+-  EXPECT_EQ(SBOX_TEST_SECOND_ERROR, runner.RunTest(cmd.value(), L"false"));
++  // ProcessChildProcessPolicy introduced in RS3.
++  if (base::win::GetVersion() >= base::win::Version::WIN10_RS3) {
++    EXPECT_EQ(SBOX_TEST_SECOND_ERROR, runner.RunTest(cmd.value(), L"false"));
++  } else {
++    EXPECT_EQ(SBOX_TEST_NOT_FOUND, runner.RunTest(cmd.value(), L"false"));
++  }
+ }
+ 
+ // This test validates that when the sandboxed target within a job spawns a
+@@ -966,6 +990,9 @@ TEST(ProcessMitigationsTest, CheckChildProcessAbnormalExit) {
+ // on a process.
+ TEST(ProcessMitigationsTest,
+      CheckWin10RestrictIndirectBranchPredictionPolicySuccess) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS3)
++    return;
++
+   //---------------------------------
+   // 1) Test setting pre-startup.
+   //---------------------------------
+@@ -995,6 +1022,10 @@ class ModuleTamperingProtectionTest
+     : public ::testing::TestWithParam<bool> {};
+ 
+ TEST_P(ModuleTamperingProtectionTest, ChildProcessStartsSuccessfully) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS3) {
++    return;
++  }
++
+   CheckPolicyTestRunner runner;
+   sandbox::TargetConfig* config = runner.GetConfig();
+ 
+@@ -1144,6 +1175,9 @@ TEST(ProcessMitigationsTest, CheckWin10KernelTransactionManagerMitigation) {
+ }
+ 
+ TEST(ProcessMitigationsTest, CheckWin10ImageLoadNoRemotePolicySuccess) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2)
++    return;
++
+   //---------------------------------
+   // 1) Test setting pre-startup.
+   //---------------------------------
+@@ -1170,6 +1204,9 @@ TEST(ProcessMitigationsTest, CheckWin10ImageLoadNoRemotePolicySuccess) {
+ // This test validates that setting the MITIGATION_IMAGE_LOAD_NO_LOW_LABEL
+ // mitigation enables the setting on a process.
+ TEST(ProcessMitigationsTest, CheckWin10ImageLoadNoLowLabelPolicySuccess) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2)
++    return;
++
+   //---------------------------------
+   // 1) Test setting pre-startup.
+   //---------------------------------
+@@ -1195,6 +1232,9 @@ TEST(ProcessMitigationsTest, CheckWin10ImageLoadNoLowLabelPolicySuccess) {
+ // This test validates that setting the MITIGATION_IMAGE_LOAD_PREFER_SYS32
+ // mitigation enables the setting on a process.
+ TEST(ProcessMitigationsTest, CheckWin10ImageLoadPreferSys32PolicySuccess) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return;
++
+   //---------------------------------
+   // 1) Test setting pre-startup.
+   //   ** Currently disabled.  All PreferSys32 tests start to explode on
+@@ -1223,6 +1263,9 @@ TEST(ProcessMitigationsTest, CheckWin10ImageLoadPreferSys32PolicySuccess) {
+ // This test validates setting a pre-startup mitigation and a post startup
+ // mitigation on the same windows policy works in release and crashes in debug.
+ TEST(ProcessMitigationsTest, SetPreAndPostStartupSamePolicy_ImageLoad) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return;
++
+   CheckPolicyTestRunner runner;
+   sandbox::TargetConfig* config = runner.GetConfig();
+ 
+@@ -1326,6 +1369,11 @@ TEST(ProcessMitigationsTest, RestrictCoreSharing) {
+ }
+ 
+ TEST(ProcessMitigationsTest, NoAllowExtraDllWildcards) {
++  // AllowExtraDll() is not supported on very first Win10 version.
++  if (base::win::GetVersion() < base::win::Version::WIN10_TH2) {
++    return;
++  }
++
+   CheckPolicyTestRunner runner;
+   sandbox::TargetConfig* config = runner.GetConfig();
+   EXPECT_EQ(config->SetProcessMitigations(MITIGATION_FORCE_MS_SIGNED_BINS),
+diff --git a/sandbox/win/src/sandbox_policy_base.cc b/sandbox/win/src/sandbox_policy_base.cc
+index cf9a6a908c6ab..30ea1cf5d2018 100644
+--- a/sandbox/win/src/sandbox_policy_base.cc
++++ b/sandbox/win/src/sandbox_policy_base.cc
+@@ -25,6 +25,7 @@
+ #include "base/win/sid.h"
+ #include "base/win/win_util.h"
+ #include "base/win/windows_handle_util.h"
++#include "base/win/windows_version.h"
+ #include "sandbox/features.h"
+ #include "sandbox/win/src/acl.h"
+ #include "sandbox/win/src/crosscall_server.h"
+@@ -271,16 +272,21 @@ ResultCode ConfigBase::SetFakeGdiInit() {
+ }
+ 
+ ResultCode ConfigBase::AllowExtraDll(std::wstring_view path) {
+-  DCHECK_EQ(MITIGATION_FORCE_MS_SIGNED_BINS,
+-            mitigations_ & MITIGATION_FORCE_MS_SIGNED_BINS)
+-      << "Enable MITIGATION_FORCE_MS_SIGNED_BINS before adding signed "
+-         "policy rules.";
+-  auto handle =
+-      SignedPolicy::GenerateRules(base::FilePath(path), PolicyMaker());
+-  if (!handle.is_valid()) {
+-    return SBOX_ERROR_BAD_PARAMS;
++  // Signed intercept rules only supported on Windows 10 TH2 and above. This
++  // must match the version checks in process_mitigations.cc for
++  // consistency.
++  if (base::win::GetVersion() >= base::win::Version::WIN10_TH2) {
++    DCHECK_EQ(MITIGATION_FORCE_MS_SIGNED_BINS,
++              mitigations_ & MITIGATION_FORCE_MS_SIGNED_BINS)
++        << "Enable MITIGATION_FORCE_MS_SIGNED_BINS before adding signed "
++           "policy rules.";
++    auto handle =
++        SignedPolicy::GenerateRules(base::FilePath(path), PolicyMaker());
++    if (!handle.is_valid()) {
++      return SBOX_ERROR_BAD_PARAMS;
++    }
++    shared_handles_.emplace_back(std::move(handle));
+   }
+-  shared_handles_.emplace_back(std::move(handle));
+   return SBOX_ALL_OK;
+ }
+ 
+@@ -324,6 +330,13 @@ ResultCode ConfigBase::SetLowBox(base::wcstring_view sid) {
+ }
+ 
+ ResultCode ConfigBase::SetProcessMitigations(MitigationFlags flags) {
++  // Prior to Win10 RS5 CreateProcess fails when AppContainer and mitigation
++  // flags are enabled. Return an error on downlevel platforms if trying to
++  // set new mitigations.
++  if (app_container_ &&
++      base::win::GetVersion() < base::win::Version::WIN10_RS5) {
++    return SBOX_ERROR_BAD_PARAMS;
++  }
+   if (!CanSetProcessMitigationsPreStartup(flags))
+     return SBOX_ERROR_BAD_PARAMS;
+   mitigations_ = flags;
+@@ -369,6 +382,19 @@ ResultCode ConfigBase::AddAppContainerProfile(
+   if (!app_container_)
+     return SBOX_ERROR_CREATE_APPCONTAINER;
+ 
++  // A bug exists in CreateProcess where enabling an AppContainer profile and
++  // passing a set of mitigation flags will generate ERROR_INVALID_PARAMETER.
++  // Apply best efforts here and convert set mitigations to delayed mitigations.
++  // This bug looks to have been fixed in Win10 RS5, so exit early if possible.
++  if (base::win::GetVersion() >= base::win::Version::WIN10_RS5)
++    return SBOX_ALL_OK;
++
++  delayed_mitigations_ =
++      mitigations_ & GetAllowedPostStartupProcessMitigations();
++  DCHECK(delayed_mitigations_ ==
++         (mitigations_ & ~(MITIGATION_SEHOP |
++                           MITIGATION_RESTRICT_INDIRECT_BRANCH_PREDICTION)));
++  mitigations_ = 0;
+   return SBOX_ALL_OK;
+ }
+ 
+diff --git a/sandbox/win/src/startup_information_helper.cc b/sandbox/win/src/startup_information_helper.cc
+index 53ad122fa5686..fce8b014a0661 100644
+--- a/sandbox/win/src/startup_information_helper.cc
++++ b/sandbox/win/src/startup_information_helper.cc
+@@ -14,6 +14,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/win/startup_information.h"
+ #include "base/win/windows_handle_util.h"
++#include "base/win/windows_version.h"
+ #include "sandbox/win/src/app_container.h"
+ #include "sandbox/win/src/nt_internals.h"
+ #include "sandbox/win/src/security_capabilities.h"
+@@ -46,6 +47,7 @@ void StartupInformationHelper::SetMitigations(MitigationFlags flags) {
+ }
+ 
+ void StartupInformationHelper::SetRestrictChildProcessCreation(bool restrict) {
++  DCHECK(base::win::GetVersion() >= base::win::Version::WIN10_TH2);
+   restrict_child_process_creation_ = restrict;
+ }
+ 
+@@ -71,6 +73,10 @@ void StartupInformationHelper::AddInheritedHandle(HANDLE handle) {
+ }
+ 
+ void StartupInformationHelper::SetAppContainer(AppContainer* container) {
++  // LowPrivilegeAppContainer only supported for Windows 10+
++  DCHECK(!container->GetEnableLowPrivilegeAppContainer() ||
++         base::win::GetVersion() >= base::win::Version::WIN10_RS1);
++
+   if (container->GetAppContainerType() == AppContainerType::kLowbox) {
+     return;
+   }

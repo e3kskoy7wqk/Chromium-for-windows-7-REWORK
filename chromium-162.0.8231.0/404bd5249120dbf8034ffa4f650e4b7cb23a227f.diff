@@ -1,0 +1,83 @@
+diff --git a/ui/base/BUILD.gn b/ui/base/BUILD.gn
+index cf7a236f59573..b8e15a9cac3c4 100644
+--- a/ui/base/BUILD.gn
++++ b/ui/base/BUILD.gn
+@@ -272,6 +272,8 @@ component("base") {
+       "win/session_change_observer.h",
+       "win/shell.cc",
+       "win/shell.h",
++      "win/touch_input.cc",
++      "win/touch_input.h",
+       "win/win_cursor.cc",
+       "win/win_cursor.h",
+       "win/win_cursor_factory.cc",
+diff --git a/ui/base/win/touch_input.cc b/ui/base/win/touch_input.cc
+new file mode 100644
+index 0000000000000..9b39640eef8f2
+--- /dev/null
++++ b/ui/base/win/touch_input.cc
+@@ -0,0 +1,22 @@
++// Copyright 2013 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/base/win/touch_input.h"
++#include "base/win/win_util.h"
++
++namespace ui {
++
++BOOL GetTouchInputInfoWrapper(HTOUCHINPUT handle,
++                              UINT count,
++                              PTOUCHINPUT pointer,
++                              int size) {
++  static const auto get_touch_input_info_func =
++      reinterpret_cast<decltype(&::GetTouchInputInfo)>(
++          base::win::GetUser32FunctionPointer("GetTouchInputInfo"));
++  if (get_touch_input_info_func)
++    return get_touch_input_info_func(handle, count, pointer, size);
++  return FALSE;
++}
++
++}  // namespace ui
+diff --git a/ui/base/win/touch_input.h b/ui/base/win/touch_input.h
+new file mode 100644
+index 0000000000000..796cdea95d604
+--- /dev/null
++++ b/ui/base/win/touch_input.h
+@@ -0,0 +1,24 @@
++// Copyright 2013 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_BASE_WIN_TOUCH_INPUT_H_
++#define UI_BASE_WIN_TOUCH_INPUT_H_
++
++#include <windows.h>
++
++#include "base/component_export.h"
++
++namespace ui {
++
++// Wrapper for GetTouchInputInfo, which is not defined before Win7. For
++// earlier OS's, this function returns FALSE.
++COMPONENT_EXPORT(UI_BASE)
++BOOL GetTouchInputInfoWrapper(HTOUCHINPUT handle,
++                              UINT count,
++                              PTOUCHINPUT pointer,
++                              int size);
++
++}  // namespace ui
++
++#endif  // UI_BASE_WIN_TOUCH_INPUT_H_
+diff --git a/ui/views/win/hwnd_message_handler.cc b/ui/views/win/hwnd_message_handler.cc
+index df88d82ebd6bb..947163ed68181 100644
+--- a/ui/views/win/hwnd_message_handler.cc
++++ b/ui/views/win/hwnd_message_handler.cc
+@@ -60,6 +60,7 @@
+ #include "ui/base/win/lock_state.h"
+ #include "ui/base/win/mouse_wheel_util.h"
+ #include "ui/base/win/session_change_observer.h"
++#include "ui/base/win/touch_input.h"
+ #include "ui/base/win/win_cursor.h"
+ #include "ui/display/screen.h"
+ #include "ui/display/types/display_constants.h"
