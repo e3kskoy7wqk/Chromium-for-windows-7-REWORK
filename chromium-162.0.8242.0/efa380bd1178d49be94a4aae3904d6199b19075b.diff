@@ -1,0 +1,22 @@
+diff --git a/content/browser/service_host/utility_sandbox_delegate_win.cc b/content/browser/service_host/utility_sandbox_delegate_win.cc
+index b755e94fda..4796b7eaed 100644
+--- a/content/browser/service_host/utility_sandbox_delegate_win.cc
++++ b/content/browser/service_host/utility_sandbox_delegate_win.cc
+@@ -364,7 +364,8 @@ bool UtilitySandboxedProcessLauncherDelegate::GetAppContainerId(
+       *appcontainer_id = UtilityAppContainerId(cmd_line_);
+       return true;
+     case sandbox::mojom::Sandbox::kPrintCompositor:
+-      if (base::FeatureList::IsEnabled(
++      if (base::win::GetVersion() >= base::win::Version::WIN10_RS1 &&
++          base::FeatureList::IsEnabled(
+               sandbox::policy::features::kPrintCompositorLPAC)) {
+         *appcontainer_id = UtilityAppContainerId(cmd_line_);
+         return true;
+@@ -507,6 +508,7 @@ bool UtilitySandboxedProcessLauncherDelegate::InitializeConfig(
+   }
+ 
+   if (sandbox_type_ == sandbox::mojom::Sandbox::kPrintCompositor &&
++      base::win::GetVersion() >= base::win::Version::WIN10_RS1 &&
+       base::FeatureList::IsEnabled(
+           sandbox::policy::features::kPrintCompositorLPAC) &&
+       !app_container_disabled_) {

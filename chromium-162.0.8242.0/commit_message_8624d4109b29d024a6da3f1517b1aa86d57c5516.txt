@@ -1,0 +1,1 @@
+[installer] Support extracting the archive from a resource    2026/9/1 19:26:05    8624d4109b29d024a6da3f1517b1aa86d57c5516

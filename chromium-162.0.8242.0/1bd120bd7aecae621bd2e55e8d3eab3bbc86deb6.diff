@@ -1,0 +1,317 @@
+diff --git a/remoting/host/touch_injector_win.cc b/remoting/host/touch_injector_win.cc
+index 836b3c653c7ee..6f6f5e7635d1c 100644
+--- a/remoting/host/touch_injector_win.cc
++++ b/remoting/host/touch_injector_win.cc
+@@ -4,14 +4,13 @@
+ 
+ #include "remoting/host/touch_injector_win.h"
+ 
+-#include <windows.h>
+-
+-#include <memory>
+ #include <string>
+ #include <utility>
+ 
+ #include "base/compiler_specific.h"
++#include "base/files/file_path.h"
+ #include "base/logging.h"
++#include "base/native_library.h"
+ #include "base/notreached.h"
+ #include "base/sequence_checker.h"
+ #include "base/time/time.h"
+@@ -28,6 +27,9 @@ using protocol::TouchEventPoint;
+ 
+ namespace {
+ 
++typedef BOOL(NTAPI* InitializeTouchInjectionFunction)(UINT32, DWORD);
++typedef BOOL(NTAPI* InjectTouchInputFunction)(UINT32,
++                                              const POINTER_TOUCH_INFO*);
+ const uint32_t kMaxSimultaneousTouchCount = 10;
+ 
+ // This is used to reinject all points that have not changed as "move"ed points,
+@@ -106,19 +108,53 @@ void ConvertToPointerTouchInfo(const TouchEventPoint& touch_point,
+ 
+ }  // namespace
+ 
+-TouchInjectorWinDelegate::TouchInjectorWinDelegate() = default;
++TouchInjectorWinDelegate::~TouchInjectorWinDelegate() {}
++
++// static.
++std::unique_ptr<TouchInjectorWinDelegate> TouchInjectorWinDelegate::Create() {
++  base::ScopedNativeLibrary library(base::FilePath(L"User32.dll"));
++  if (!library.is_valid()) {
++    PLOG(INFO) << "Failed to get library module for touch injection functions.";
++    return nullptr;
++  }
+ 
+-TouchInjectorWinDelegate::~TouchInjectorWinDelegate() = default;
++  InitializeTouchInjectionFunction init_func =
++      reinterpret_cast<InitializeTouchInjectionFunction>(
++          library.GetFunctionPointer("InitializeTouchInjection"));
++  if (!init_func) {
++    PLOG(INFO) << "Failed to get InitializeTouchInjection function handle.";
++    return nullptr;
++  }
++
++  InjectTouchInputFunction inject_touch_func =
++      reinterpret_cast<InjectTouchInputFunction>(
++          library.GetFunctionPointer("InjectTouchInput"));
++  if (!inject_touch_func) {
++    PLOG(INFO) << "Failed to get InjectTouchInput.";
++    return nullptr;
++  }
++
++  return std::unique_ptr<TouchInjectorWinDelegate>(new TouchInjectorWinDelegate(
++      library.release(), init_func, inject_touch_func));
++}
++
++TouchInjectorWinDelegate::TouchInjectorWinDelegate(
++    base::NativeLibrary library,
++    InitializeTouchInjectionFunction initialize_touch_injection_func,
++    InjectTouchInputFunction inject_touch_input_func)
++    : library_module_(library),
++      initialize_touch_injection_func_(initialize_touch_injection_func),
++      inject_touch_input_func_(inject_touch_input_func) {}
+ 
+ BOOL TouchInjectorWinDelegate::InitializeTouchInjection(UINT32 max_count,
+                                                         DWORD dw_mode) {
+-  return ::InitializeTouchInjection(max_count, dw_mode);
++  return initialize_touch_injection_func_(max_count, dw_mode);
+ }
+ 
+-BOOL TouchInjectorWinDelegate::InjectTouchInput(
++DWORD TouchInjectorWinDelegate::InjectTouchInput(
+     UINT32 count,
+     const POINTER_TOUCH_INFO* contacts) {
+-  return ::InjectTouchInput(count, contacts);
++  return inject_touch_input_func_(count, contacts);
+ }
+ 
+ TouchInjectorWin::TouchInjectorWin() = default;
+@@ -129,12 +165,19 @@ TouchInjectorWin::~TouchInjectorWin() {
+   }
+ }
+ 
+-// Note that `delegate_` is created lazily here so that tests can inject a mock
+-// delegate and set expectations on it before calling Init().
++// Note that TouchInjectorWinDelegate::Create() is not called in this method
++// so that a mock delegate can be injected in tests and set expectations on the
++// mock and return value of this method.
+ bool TouchInjectorWin::Init() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   if (!delegate_) {
+-    delegate_ = std::make_unique<TouchInjectorWinDelegate>();
++    delegate_ = TouchInjectorWinDelegate::Create();
++  }
++
++  // If initializing the delegate failed above, then the platform likely doesn't
++  // support touch (or the libraries failed to load for some reason).
++  if (!delegate_) {
++    return false;
+   }
+ 
+   if (!delegate_->InitializeTouchInjection(kMaxSimultaneousTouchCount,
+@@ -156,9 +199,9 @@ void TouchInjectorWin::Deinitialize() {
+   if (had_touches) {
+     RecordRemoteTouchInjectionActivity(false);
+   }
+-  // Reset `delegate_` so a fresh instance (or test mock) is used if Init() is
+-  // called again.
+-  delegate_.reset();
++  // Same reason as TouchInjectorWin::Init(). For injecting mock delegates for
++  // tests, a new delegate is created here.
++  delegate_ = TouchInjectorWinDelegate::Create();
+   last_injected_time_ = base::TimeTicks();
+   keep_alive_timer_.Stop();
+ }
+diff --git a/remoting/host/touch_injector_win.h b/remoting/host/touch_injector_win.h
+index 277cbeae112d2..6d01e967e63de 100644
+--- a/remoting/host/touch_injector_win.h
++++ b/remoting/host/touch_injector_win.h
+@@ -13,6 +13,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include "base/scoped_native_library.h"
+ #include "base/sequence_checker.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+@@ -29,16 +30,34 @@ class TouchEvent;
+ // The methods are virtual for mocking.
+ class TouchInjectorWinDelegate {
+  public:
+-  TouchInjectorWinDelegate();
+   TouchInjectorWinDelegate(const TouchInjectorWinDelegate&) = delete;
+   TouchInjectorWinDelegate& operator=(const TouchInjectorWinDelegate&) = delete;
+ 
+   virtual ~TouchInjectorWinDelegate();
+ 
++  // Determines whether Windows touch injection functions can be used.
++  // Returns a non-null TouchInjectorWinDelegate on success.
++  static std::unique_ptr<TouchInjectorWinDelegate> Create();
++
+   // These match the functions in MSDN.
+   virtual BOOL InitializeTouchInjection(UINT32 max_count, DWORD dw_mode);
+-  virtual BOOL InjectTouchInput(UINT32 count,
+-                                const POINTER_TOUCH_INFO* contacts);
++  virtual DWORD InjectTouchInput(UINT32 count,
++                                 const POINTER_TOUCH_INFO* contacts);
++
++ protected:
++  // Ctor in protected scope for mocking.
++  // This object takes ownership of the |library|.
++  TouchInjectorWinDelegate(
++      base::NativeLibrary library,
++      BOOL(NTAPI* initialize_touch_injection_func)(UINT32, DWORD),
++      BOOL(NTAPI* inject_touch_input_func)(UINT32, const POINTER_TOUCH_INFO*));
++
++ private:
++  base::ScopedNativeLibrary library_module_;
++
++  // Pointers to Windows touch injection functions.
++  BOOL(NTAPI* initialize_touch_injection_func_)(UINT32, DWORD);
++  BOOL(NTAPI* inject_touch_input_func_)(UINT32, const POINTER_TOUCH_INFO*);
+ };
+ 
+ // This class converts TouchEvent objects to POINTER_TOUCH_INFO so that it can
+@@ -93,7 +112,7 @@ class TouchInjectorWin {
+   // Windows doesn't see a touch point within ~1s, it will end the touch point.
+   void OnKeepAlive();
+ 
+-  // Set to null if touch injection initialization failed.
++  // Set to null if touch injection is not available from the OS.
+   std::unique_ptr<TouchInjectorWinDelegate> delegate_;
+ 
+   // TODO(rkuroiwa): crbug.com/470203
+diff --git a/remoting/host/touch_injector_win_unittest.cc b/remoting/host/touch_injector_win_unittest.cc
+index 570d45c894b59..52c9faad59463 100644
+--- a/remoting/host/touch_injector_win_unittest.cc
++++ b/remoting/host/touch_injector_win_unittest.cc
+@@ -82,14 +82,15 @@ MATCHER_P(EqualsPointerTouchInfoFlag, id_to_flag_map, "") {
+ 
+ class TouchInjectorWinDelegateMock : public TouchInjectorWinDelegate {
+  public:
+-  TouchInjectorWinDelegateMock() = default;
+-  ~TouchInjectorWinDelegateMock() override = default;
++  TouchInjectorWinDelegateMock()
++      : TouchInjectorWinDelegate(nullptr, nullptr, nullptr) {}
++  ~TouchInjectorWinDelegateMock() override {}
+ 
+   MOCK_METHOD(BOOL,
+               InitializeTouchInjection,
+               (UINT32 max_count, DWORD dw_mode),
+               (override));
+-  MOCK_METHOD(BOOL,
++  MOCK_METHOD(DWORD,
+               InjectTouchInput,
+               (UINT32 count, const POINTER_TOUCH_INFO* contacts),
+               (override));
+@@ -531,20 +532,20 @@ TEST_F(TouchInjectorWinTest, InjectKeepAliveMoves) {
+   id_to_flags[1u] = kStartFlag;
+   EXPECT_CALL(*delegate_mock,
+               InjectTouchInput(2, EqualsPointerTouchInfoFlag(id_to_flags)))
+-      .WillOnce(Return(1));
++      .WillOnce(Return(2));
+ 
+   id_to_flags[0u] = kMoveFlag;
+   id_to_flags[1u] = kMoveFlag;
+   EXPECT_CALL(*delegate_mock,
+               InjectTouchInput(2, EqualsPointerTouchInfoFlag(id_to_flags)))
+       .Times(2)
+-      .WillRepeatedly(Return(1));
++      .WillRepeatedly(Return(2));
+ 
+   id_to_flags[0u] = kEndFlag;
+   id_to_flags[1u] = kEndFlag;
+   EXPECT_CALL(*delegate_mock,
+               InjectTouchInput(2, EqualsPointerTouchInfoFlag(id_to_flags)))
+-      .WillOnce(Return(1));
++      .WillOnce(Return(2));
+ 
+   injector_.SetInjectorDelegateForTest(std::move(delegate_mock));
+   EXPECT_TRUE(injector_.Init());
+@@ -583,20 +584,20 @@ TEST_F(TouchInjectorWinTest,
+   id_to_flags[1u] = kStartFlag;
+   EXPECT_CALL(*delegate_mock,
+               InjectTouchInput(2, EqualsPointerTouchInfoFlag(id_to_flags)))
+-      .WillOnce(Return(1));
++      .WillOnce(Return(2));
+ 
+   id_to_flags[0u] = kMoveFlag;
+   id_to_flags[1u] = kMoveFlag;
+   EXPECT_CALL(*delegate_mock,
+               InjectTouchInput(2, EqualsPointerTouchInfoFlag(id_to_flags)))
+       .Times(2)
+-      .WillRepeatedly(Return(1));
++      .WillRepeatedly(Return(2));
+ 
+   id_to_flags[0u] = kEndFlag;
+   id_to_flags[1u] = kEndFlag;
+   EXPECT_CALL(*delegate_mock,
+               InjectTouchInput(2, EqualsPointerTouchInfoFlag(id_to_flags)))
+-      .WillOnce(Return(1));
++      .WillOnce(Return(2));
+ 
+   injector_.SetInjectorDelegateForTest(std::move(delegate_mock));
+   EXPECT_TRUE(injector_.Init());
+diff --git a/remoting/host/win/BUILD.gn b/remoting/host/win/BUILD.gn
+index 5937634406a46..2bf99846f2786 100644
+--- a/remoting/host/win/BUILD.gn
++++ b/remoting/host/win/BUILD.gn
+@@ -268,7 +268,6 @@ source_set("win") {
+     deps += [ "//components/policy:generated" ]
+   }
+   libs = [
+-    "dxgi.lib",
+     "shcore.lib",
+     "userenv.lib",
+     "wtsapi32.lib",
+diff --git a/remoting/host/win/evaluate_3d_display_mode.cc b/remoting/host/win/evaluate_3d_display_mode.cc
+index dac08909789f4..e52f5eb818814 100644
+--- a/remoting/host/win/evaluate_3d_display_mode.cc
++++ b/remoting/host/win/evaluate_3d_display_mode.cc
+@@ -11,7 +11,10 @@
+ 
+ #include <iostream>
+ 
++#include "base/files/file_path.h"
+ #include "base/logging.h"
++#include "base/native_library.h"
++#include "base/scoped_native_library.h"
+ #include "base/strings/string_util.h"
+ #include "remoting/host/base/host_exit_codes.h"
+ #include "remoting/host/base/switches.h"
+@@ -23,11 +26,32 @@ namespace {
+ 
+ constexpr char k3dDisplayModeEnabled[] = "3D-Display-Mode";
+ 
++typedef HRESULT(WINAPI* CreateDXGIFactory2Function)(UINT Flags,
++                                                    REFIID riid,
++                                                    void** ppFactory);
++
+ }  // namespace
+ 
+ int Evaluate3dDisplayMode() {
++  // We can't directly reference CreateDXGIFactory2 is it does not exist on
++  // earlier Windows builds.  Therefore we need a LoadLibrary / GetProcAddress
++  // dance.
++  base::ScopedNativeLibrary library(base::FilePath(L"dxgi.dll"));
++  if (!library.is_valid()) {
++    PLOG(INFO) << "Failed to get DXGI library module.";
++    return kInitializationFailed;
++  }
++
++  CreateDXGIFactory2Function factory_func =
++      reinterpret_cast<CreateDXGIFactory2Function>(
++          library.GetFunctionPointer("CreateDXGIFactory2"));
++  if (!factory_func) {
++    PLOG(INFO) << "Failed to get CreateDXGIFactory2 function handle.";
++    return kInitializationFailed;
++  }
++
+   Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+-  HRESULT hr = ::CreateDXGIFactory2(/*flags=*/0, IID_PPV_ARGS(&factory));
++  HRESULT hr = factory_func(/*flags=*/0, IID_PPV_ARGS(&factory));
+   if (hr != S_OK) {
+     LOG(WARNING) << "CreateDXGIFactory2 failed: 0x" << std::hex << hr;
+     return kInitializationFailed;

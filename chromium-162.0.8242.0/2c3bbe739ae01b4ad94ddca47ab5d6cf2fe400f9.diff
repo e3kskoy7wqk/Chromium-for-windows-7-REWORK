@@ -1,0 +1,27 @@
+diff --git a/third_party/BUILD.gn b/third_party/BUILD.gn
+index bd5ff1965579b..d406e952273ab 100644
+--- a/third_party/BUILD.gn
++++ b/third_party/BUILD.gn
+@@ -2,7 +2,10 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/buildflag_header.gni")
+ import("//build/config/features.gni")
++import("//build/config/freetype/freetype.gni")
++import("//third_party/harfbuzz/harfbuzz.gni")
+ import("//third_party/libjpeg.gni")
+ 
+ assert(
+@@ -45,3 +48,11 @@ group("jpeg_includes") {
+     public_configs = [ "//third_party/libjpeg:libjpeg_config" ]
+   }
+ }
++
++buildflag_header("freetype_buildflags") {
++  header = "freetype_buildflags.h"
++  flags = [
++    "USE_SYSTEM_FREETYPE=$use_system_freetype",
++    "ENABLE_FREETYPE=$enable_freetype",
++  ]
++}

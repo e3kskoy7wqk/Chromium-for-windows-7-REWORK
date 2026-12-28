@@ -1,0 +1,97 @@
+diff --git a/sandbox/policy/win/sandbox_win.cc b/sandbox/policy/win/sandbox_win.cc
+index b8cf9df62ee42..c80dc23b27a0b 100644
+--- a/sandbox/policy/win/sandbox_win.cc
++++ b/sandbox/policy/win/sandbox_win.cc
+@@ -55,6 +55,7 @@
+ #include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "crypto/obsolete/sha1.h"
++#include "sandbox/features.h"
+ #include "sandbox/policy/features.h"
+ #include "sandbox/policy/mojom/sandbox.mojom.h"
+ #include "sandbox/policy/sandbox_type.h"
+@@ -327,6 +328,13 @@ BOOL WINAPI DuplicateHandlePatch(HANDLE source_process_handle,
+ }
+ #endif
+ 
++bool IsAppContainerEnabled() {
++  if (!sandbox::features::IsAppContainerSandboxSupported())
++    return false;
++
++  return base::FeatureList::IsEnabled(features::kRendererAppContainer);
++}
++
+ std::string_view GetAppContainerNameFromType(Sandbox sandbox_type) {
+   switch (sandbox_type) {
+     case Sandbox::kXrCompositing:
+@@ -738,7 +746,7 @@ void SandboxWin::AddBaseHandleClosePolicy(TargetConfig* config) {
+ ResultCode SandboxWin::AddAppContainerPolicy(TargetConfig* config,
+                                              base::wcstring_view sid) {
+   DCHECK(!config->IsConfigured());
+-  if (base::FeatureList::IsEnabled(features::kRendererAppContainer)) {
++  if (IsAppContainerEnabled()) {
+     ResultCode result = config->SetLowBox(sid);
+     if (result != SBOX_ALL_OK) {
+       return result;
+@@ -761,7 +769,9 @@ ResultCode SandboxWin::AddWin32kLockdownPolicy(TargetConfig* config) {
+   if (result != SBOX_ALL_OK)
+     return result;
+ 
+-  if (!base::FeatureList::IsEnabled(features::kWinSboxNoFakeGdiInit)) {
++  // winmm.dll, used by timeGetTime, depends on user32 and gdi32 until RS1.
++  if (base::win::GetVersion() <= base::win::Version::WIN10_TH2 ||
++      !base::FeatureList::IsEnabled(features::kWinSboxNoFakeGdiInit)) {
+     return config->SetFakeGdiInit();
+   }
+   return SBOX_ALL_OK;
+@@ -774,6 +784,8 @@ ResultCode SandboxWin::AddAppContainerProfileToConfig(
+     std::string_view appcontainer_id,
+     TargetConfig* config) {
+   DCHECK(!config->IsConfigured());
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1)
++    return SBOX_ALL_OK;
+   std::wstring profile_name =
+       GetAppContainerProfileName(appcontainer_id, sandbox_type);
+ 
+@@ -808,6 +820,9 @@ ResultCode SandboxWin::AddAppContainerProfileToConfig(
+ bool SandboxWin::IsAppContainerEnabledForSandbox(
+     const base::CommandLine& command_line,
+     Sandbox sandbox_type) {
++  if (!sandbox::features::IsAppContainerSandboxSupported())
++    return false;
++
+   if (sandbox_type == Sandbox::kMediaFoundationCdm)
+     return true;
+ 
+diff --git a/sandbox/policy/win/sandbox_win_unittest.cc b/sandbox/policy/win/sandbox_win_unittest.cc
+index 7e240d60eb003..2fc68a609e165 100644
+--- a/sandbox/policy/win/sandbox_win_unittest.cc
++++ b/sandbox/policy/win/sandbox_win_unittest.cc
+@@ -24,6 +24,7 @@
+ #include "base/types/expected.h"
+ #include "base/win/security_descriptor.h"
+ #include "base/win/sid.h"
++#include "base/win/windows_version.h"
+ #include "build/build_config.h"
+ #include "sandbox/policy/mojom/sandbox.mojom.h"
+ #include "sandbox/policy/sandbox_type.h"
+@@ -250,6 +251,9 @@ class SandboxWinTest : public ::testing::Test {
+ }  // namespace
+ 
+ TEST_F(SandboxWinTest, AppContainerAccessCheckFail) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1) {
++    return;
++  }
+   base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
+   auto result = CreateAppContainerProfile(
+       command_line, true, sandbox::mojom::Sandbox::kMediaFoundationCdm);
+@@ -258,6 +262,9 @@ TEST_F(SandboxWinTest, AppContainerAccessCheckFail) {
+ }
+ 
+ TEST_F(SandboxWinTest, AppContainerCheckProfile) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS1) {
++    return;
++  }
+   constexpr wchar_t kInternetClient[] = L"internetClient";
+   constexpr wchar_t kPrivateNetworkClientServer[] =
+       L"privateNetworkClientServer";

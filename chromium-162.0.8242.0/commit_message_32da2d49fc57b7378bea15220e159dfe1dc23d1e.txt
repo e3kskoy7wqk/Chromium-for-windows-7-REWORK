@@ -1,0 +1,1 @@
+gpu: Call D3D11CreateDevice and D3D12CreateDevice directly    2026/12/22 15:12:34    32da2d49fc57b7378bea15220e159dfe1dc23d1e

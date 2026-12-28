@@ -1,0 +1,1 @@
+[DirectComposition] Remove pre-RS5 Windows version checks    2026/12/19 12:37:30    a018527c230dee9b9536b317f5328ed557e78f86

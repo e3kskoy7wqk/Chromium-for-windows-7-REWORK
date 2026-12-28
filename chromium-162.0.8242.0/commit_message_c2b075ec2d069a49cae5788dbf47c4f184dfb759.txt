@@ -1,0 +1,1 @@
+serial: Also cancel pending reads with CancelIoEx on Windows    2026/12/22 4:27:35    c2b075ec2d069a49cae5788dbf47c4f184dfb759

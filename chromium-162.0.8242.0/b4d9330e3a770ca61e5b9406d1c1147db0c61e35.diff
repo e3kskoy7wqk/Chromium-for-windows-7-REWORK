@@ -1,0 +1,106 @@
+diff --git a/content/app/initialize_mojo_core.cc b/content/app/initialize_mojo_core.cc
+index b4c00de3fb90c8f0f4709dfe4f3a18fff49ab00e..e9e9657f4a06d0e349df6d356628d162e7cad704 100644
+--- a/content/app/initialize_mojo_core.cc
++++ b/content/app/initialize_mojo_core.cc
+@@ -99,7 +99,15 @@ void InitializeMojoCore() {
+     DCHECK(!config.is_broker_process);
+     // Otherwise, this is a sandboxed process that will need brokering to
+     // allocate shared memory.
++#if BUILDFLAG(IS_WIN)
++    mojo::core::InstallMojoIpczBaseSharedMemoryHooks(
++        mojo::PlatformChannel::RecoverPassedEndpointFromString(
++            command_line.GetSwitchValueASCII(
++                switches::kSharedMemoryBrokerHandle)),
++        /*wait_for_channel_handle=*/false);
++#else
+     mojo::core::InstallMojoIpczBaseSharedMemoryHooks();
++#endif
+   }
+ #endif  // !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_FUCHSIA)
+ }
+diff --git a/content/browser/child_process_launcher_helper.h b/content/browser/child_process_launcher_helper.h
+index 4be849e01f37ec5265f01e8151b364d46baa2f2d..224a3c094c42e3050c30b51a72e2b1735a553b10 100644
+--- a/content/browser/child_process_launcher_helper.h
++++ b/content/browser/child_process_launcher_helper.h
+@@ -394,6 +394,8 @@ class ChildProcessLauncherHelper
+ #if BUILDFLAG(IS_WIN)
+   // Only valid if the host process has logging enabled.
+   base::win::ScopedHandle log_handle_;
++
++  std::optional<mojo::PlatformChannel> shared_memory_broker_channel_;
+ #endif
+ 
+ #if BUILDFLAG(IS_IOS)
+diff --git a/content/browser/child_process_launcher_helper_win.cc b/content/browser/child_process_launcher_helper_win.cc
+index e9f9c27da15ec59b6c7c477fdd16cf9d33a51c0e..eea20b97236efd9b8af06d48c54864d92dd8f049 100644
+--- a/content/browser/child_process_launcher_helper_win.cc
++++ b/content/browser/child_process_launcher_helper_win.cc
+@@ -24,8 +24,10 @@
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/result_codes.h"
++#include "mojo/core/embedder/embedder.h"
+ #include "mojo/public/cpp/platform/named_platform_channel.h"
+ #include "mojo/public/cpp/platform/platform_channel.h"
++#include "sandbox/policy/sandbox_type.h"
+ #include "sandbox/policy/win/sandbox_win.h"
+ 
+ namespace {
+@@ -151,6 +153,15 @@ bool ChildProcessLauncherHelper::BeforeLaunchOnLauncherThread(
+   if (!options->elevated) {
+     mojo_channel_->PrepareToPassRemoteEndpoint(&options->handles_to_inherit,
+                                                command_line());
++    if (base::win::GetVersion() < base::win::Version::WIN8_1 &&
++        !sandbox::policy::IsUnsandboxedSandboxType(
++            sandbox::policy::SandboxTypeFromCommandLine(*command_line()))) {
++      shared_memory_broker_channel_.emplace(
++          mojo::PlatformChannel::Mode::kBroker);
++      command_line()->AppendSwitchASCII(
++          switches::kSharedMemoryBrokerHandle,
++          shared_memory_broker_channel_->PrepareToPassRemoteEndpoint(*options));
++    }
+   }
+   return true;
+ }
+@@ -197,6 +208,15 @@ void ChildProcessLauncherHelper::FinishStartSandboxedProcessOnLauncherThread(
+     DWORD last_error,
+     int launch_result) {
+   CHECK(CurrentlyOnProcessLauncherTaskRunner(), base::NotFatalUntil::M159);
++  if (shared_memory_broker_channel_) {
++    shared_memory_broker_channel_->RemoteProcessLaunchAttempted();
++    if (process.IsValid()) {
++      mojo::core::StartSharedMemoryBroker(
++          process.Duplicate(), shared_memory_broker_channel_->TakeLocalEndpoint(),
++          mojo::PlatformChannelEndpoint());
++    }
++    shared_memory_broker_channel_.reset();
++  }
+   ChildProcessLauncherHelper::Process process_wrapper;
+   process_wrapper.process = std::move(process);
+   PostLaunchOnLauncherThread(std::move(process_wrapper), last_error,
+diff --git a/content/public/common/content_switches.cc b/content/public/common/content_switches.cc
+index 4fa18bad557b6b4d801a99c62ecced4356580c1d..aeac23f9b372f127d7ee531748c1f3438bed5e42 100644
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -942,6 +942,9 @@ const char kEnableWin7WebRtcHWH264Decoding[] =
+ // This switch allows us to pass the shared memory handle to the renderer.
+ const char kFontCacheSharedHandle[] = "font-cache-shared-handle";
+ 
++// Inherited client pipe for brokered shared memory allocations before Win8.1.
++const char kSharedMemoryBrokerHandle[] = "shared-memory-broker-handle";
++
+ // Raise the timer interrupt frequency in all Chrome processes, for experimental
+ // purposes. This feature is needed because as of Windows 10 2004 the scheduling
+ // effects of changing the timer interrupt frequency are not global, and this
+diff --git a/content/public/common/content_switches.h b/content/public/common/content_switches.h
+index d4e3b8f266593ea44593cbe7a232475c2ecd8c3c..efd17764e09f48a33eca37bd8b3208e0bcf52a66 100644
+--- a/content/public/common/content_switches.h
++++ b/content/public/common/content_switches.h
+@@ -266,6 +266,7 @@ CONTENT_EXPORT extern const char kDisableLegacyIntermediateWindow[];
+ CONTENT_EXPORT extern const char kDisableLegacyIntermediateWindow[];
+ // Switch to pass the font cache shared memory handle to the renderer.
+ CONTENT_EXPORT extern const char kFontCacheSharedHandle[];
++CONTENT_EXPORT extern const char kSharedMemoryBrokerHandle[];
+ CONTENT_EXPORT extern const char kRaiseTimerFrequency[];
+ CONTENT_EXPORT extern const char kGpu2StartupDialog[];
+ CONTENT_EXPORT extern const char kAudioProcessHighPriority[];

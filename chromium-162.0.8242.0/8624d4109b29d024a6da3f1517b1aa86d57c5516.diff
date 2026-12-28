@@ -1,0 +1,26 @@
+diff --git a/chrome/installer/setup/unpack_archive.cc b/chrome/installer/setup/unpack_archive.cc
+--- a/chrome/installer/setup/unpack_archive.cc
++++ b/chrome/installer/setup/unpack_archive.cc
+@@ -26,6 +26,7 @@
+ #include "base/types/expected.h"
+ #include "base/types/expected_macros.h"
+ #include "base/win/pe_image_reader.h"
++#include "base/win/windows_version.h"
+ #include "chrome/installer/setup/installer_state.h"
+ #include "chrome/installer/setup/setup_constants.h"
+ #include "chrome/installer/setup/setup_util.h"
+@@ -304,9 +304,13 @@ UnPackStatus UnpackFromMiniInstaller(const base::FilePath& mini_installer_path,
+   // as an image for that process. Doing so here reuses the same section object,
+   // page cache, etc. Any pages that have already been read by the parent
+   // process will be available here without extra I/O.
++  DWORD flags = LOAD_LIBRARY_AS_DATAFILE;
++  if (base::win::GetVersion() >= base::win::Version::VISTA) {
++    flags |= LOAD_LIBRARY_AS_IMAGE_RESOURCE;
++  }
+   base::ScopedNativeLibrary module(::LoadLibraryExW(
+       mini_installer_path.value().c_str(), nullptr,
+-      LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE));
++      flags));
+   if (!module.is_valid()) {
+     const auto error = ::GetLastError();
+     PLOG(ERROR) << "Failed to load " << mini_installer_path;

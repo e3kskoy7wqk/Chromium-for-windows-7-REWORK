@@ -1,0 +1,33 @@
+diff --git a/build/config/BUILDCONFIG.gn b/build/config/BUILDCONFIG.gn
+index e452e92..12c677f 100644
+--- a/build/config/BUILDCONFIG.gn
++++ b/build/config/BUILDCONFIG.gn
+@@ -743,7 +749,7 @@ foreach(_target_type,
+             filter_include(configs, [ "//build/config/sanitizers:alloc_token" ])
+       }
+ 
+-      if (current_os == "win" &&
++      if (current_os == "win" && false &&
+           filter_include(configs, [ "//build/win:apisethelper" ]) != []) {
+         # Prepend apisethelper.lib ahead of both the target's own `libs` and
+         # `//build/config:default_libs` so allowlisted API-set imports override
+diff --git a/build/config/win/BUILD.gn b/build/config/win/BUILD.gn
+index 93f8f70..938352d 100644
+--- a/build/config/win/BUILD.gn
++++ b/build/config/win/BUILD.gn
+@@ -466,7 +466,6 @@ config("delayloads_except_dbghelp") {
+     "/DELAYLOAD:wevtapi.dll",
+     "/DELAYLOAD:winhttp.dll",
+     "/DELAYLOAD:wininet.dll",
+-    "/DELAYLOAD:winmm.dll",
+     "/DELAYLOAD:winspool.drv",
+     "/DELAYLOAD:wintrust.dll",
+     "/DELAYLOAD:winusb.dll",
+@@ -493,6 +492,7 @@ config("delayloads_not_for_child_dll") {
+   ldflags = [
+     "/DELAYLOAD:crypt32.dll",
+     "/DELAYLOAD:dwrite.dll",
++    "/DELAYLOAD:winmm.dll",
+     "/DELAYLOAD:ws2_32.dll",
+   ]
+ }

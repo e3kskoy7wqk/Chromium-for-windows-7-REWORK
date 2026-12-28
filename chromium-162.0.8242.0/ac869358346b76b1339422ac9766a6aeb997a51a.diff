@@ -1,0 +1,53 @@
+diff --git a/ui/base/fullscreen_win.cc b/ui/base/fullscreen_win.cc
+index 3cd12b80f7f93..425c9e630c505 100644
+--- a/ui/base/fullscreen_win.cc
++++ b/ui/base/fullscreen_win.cc
+@@ -7,6 +7,7 @@
+ #include <windows.h>
+ 
+ #include <shellapi.h>
++#include "base/win/windows_version.h"
+ 
+ #include "base/metrics/histogram_macros.h"
+ #include "base/time/time.h"
+@@ -17,9 +18,28 @@ namespace ui {
+ namespace {
+ 
+ bool IsPlatformFullScreenMode() {
+-  QUERY_USER_NOTIFICATION_STATE state = {};
++  // SHQueryUserNotificationState is only available for Vista and above.
++#if defined(NTDDI_VERSION) && (NTDDI_VERSION >= NTDDI_VISTA)
++  if (base::win::GetVersion() < base::win::Version::VISTA)
++    return false;
++
++  typedef HRESULT(WINAPI *SHQueryUserNotificationStatePtr)(
++      QUERY_USER_NOTIFICATION_STATE* state);
++
++  HMODULE shell32_base = ::GetModuleHandle(L"shell32.dll");
++  if (!shell32_base) {
++    return false;
++  }
++  SHQueryUserNotificationStatePtr query_user_notification_state_ptr =
++        reinterpret_cast<SHQueryUserNotificationStatePtr>
++            (::GetProcAddress(shell32_base, "SHQueryUserNotificationState"));
++  if (!query_user_notification_state_ptr) {
++    return false;
++  }
++
++  QUERY_USER_NOTIFICATION_STATE state;
+   base::ElapsedTimer timer;
+-  const HRESULT result = ::SHQueryUserNotificationState(&state);
++  const HRESULT result = (*query_user_notification_state_ptr)(&state);
+   const base::TimeDelta elapsed = timer.Elapsed();
+   UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES(
+       "Notifications.Fullscreen.ShellQueryDuration", elapsed,
+@@ -29,6 +49,9 @@ bool IsPlatformFullScreenMode() {
+   }
+   return state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+          state == QUNS_PRESENTATION_MODE;
++#else
++  return false;
++#endif
+ }
+ 
+ bool IsFullScreenWindowMode() {

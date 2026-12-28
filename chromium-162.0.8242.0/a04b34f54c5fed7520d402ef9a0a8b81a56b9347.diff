@@ -1,0 +1,13 @@
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h
+index 3a402d099a202..d58909e2396f5 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_config.h
+@@ -51,7 +51,7 @@ extern BASE_EXPORT PartitionTlsKey g_thread_cache_key;
+ // `pthread_key_create()` destructors for thread-exit teardown and therefore
+ // keeps `PartitionTls` in dynamic `pthread_key_t` TLS.
+ #if PA_BUILDFLAG(IS_WIN) && !PA_BUILDFLAG(IS_COMPONENT_BUILD)
+-#define PA_CONFIG_PARTITION_TLS_USE_STATIC_THREAD_LOCAL() 1
++#define PA_CONFIG_PARTITION_TLS_USE_STATIC_THREAD_LOCAL() 0
+ #else
+ #define PA_CONFIG_PARTITION_TLS_USE_STATIC_THREAD_LOCAL() 0
+ #endif
