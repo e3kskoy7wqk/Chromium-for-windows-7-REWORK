@@ -1,0 +1,28 @@
+diff --git a/components/download/internal/common/base_file_win.cc b/components/download/internal/common/base_file_win.cc
+index 42e1224957970..fb7a771c23119 100644
+--- a/components/download/internal/common/base_file_win.cc
++++ b/components/download/internal/common/base_file_win.cc
+@@ -347,10 +309,21 @@ void BaseFile::InitializeFileWin(base::File* file,
+   }
+ 
+   FILE_ATTRIBUTE_TAG_INFO tag_info = {};
+-  if (!::GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo,
++typedef BOOL (WINAPI *pfnGetFileInformationByHandleEx)(
++        HANDLE                    hFile,
++        FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
++        LPVOID                    lpFileInformation,
++        DWORD                     dwBufferSize
++);
++static pfnGetFileInformationByHandleEx pGetFileInformationByHandleEx = NULL;
++
++    pGetFileInformationByHandleEx = (pfnGetFileInformationByHandleEx)
++        GetProcAddress(GetModuleHandle(TEXT("kernel32.dll")),
++                "GetFileInformationByHandleEx");
++  if (!pGetFileInformationByHandleEx || !pGetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo,
+                                       &tag_info, sizeof(tag_info))) {
+     const DWORD err = ::GetLastError();
+-    if (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED ||
++    if (!pGetFileInformationByHandleEx || err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED ||
+         err == ERROR_INVALID_PARAMETER) {
+       // Some filesystems (e.g., WebDAV, SMB/NAS, VM shared folders) do not
+       // support `FileAttributeTagInfo`; fall back to

@@ -1,0 +1,31 @@
+diff --git a/chrome/browser/resources/settings/route.ts b/chrome/browser/resources/settings/route.ts
+index a47ea03ea3253..e047efe00fc2d 100644
+--- a/chrome/browser/resources/settings/route.ts
++++ b/chrome/browser/resources/settings/route.ts
+@@ -399,6 +399,11 @@ function createRoutes(): SettingsRoutes {
+     // <if expr="is_linux">
+     r.CAPTIONS = r.ACCESSIBILITY.createChild('/captions');
+     // </if>
++    // <if expr="is_win">
++    if (!loadTimeData.getBoolean('isWindows10OrNewer')) {
++      r.CAPTIONS = r.ACCESSIBILITY.createChild('/captions');
++    }
++    // </if>
+ 
+     if (isSettingsRefresh2026Enabled) {
+       r.FONTS = r.ACCESSIBILITY.createChild('font');
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index f5bbd0b22e340..8fe72571cea77 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -312,6 +312,10 @@ void AddA11yStrings(content::WebUIDataSource* html_source) {
+   };
+   html_source->AddLocalizedStrings(kLocalizedStrings);
+ 
++#if BUILDFLAG(IS_WIN)
++  html_source->AddBoolean("isWindows10OrNewer", true);
++#endif
++
+ #if !BUILDFLAG(IS_CHROMEOS)
+   html_source->AddBoolean("pageColorsSettingsEnabled",
+                           features::IsPageColorsSettingsEnabled());

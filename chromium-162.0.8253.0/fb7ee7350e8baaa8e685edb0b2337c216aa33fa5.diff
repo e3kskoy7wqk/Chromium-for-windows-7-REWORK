@@ -1,0 +1,95 @@
+diff --git a/chrome/browser/chrome_browser_main_win.cc b/chrome/browser/chrome_browser_main_win.cc
+index 404c654ee4b90..e15d919b9e7b5 100644
+--- a/chrome/browser/chrome_browser_main_win.cc
++++ b/chrome/browser/chrome_browser_main_win.cc
+@@ -38,6 +38,7 @@
+ #include "base/notreached.h"
+ #include "base/path_service.h"
+ #include "base/process/process_handle.h"
++#include "base/scoped_native_library.h"
+ #include "base/strings/cstring_view.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -145,6 +146,10 @@ namespace {
+ 
+ constexpr base::TimeDelta kCacheBiometricsAvailabilityDelay = base::Seconds(30);
+ 
++typedef HRESULT (STDAPICALLTYPE* RegisterApplicationRestartProc)(
++    const wchar_t* command_line,
++    DWORD flags);
++
+ void InitializeWindowProcExceptions() {
+   base::win::WinProcExceptionFilter exception_filter =
+       base::win::SetWinProcExceptionFilter(&CrashForException_ExportThunk);
+@@ -864,11 +869,20 @@ void ChromeBrowserMainPartsWin::PostBrowserStart() {
+ // static
+ void ChromeBrowserMainPartsWin::RegisterApplicationRestart(
+     const base::CommandLine& parsed_command_line) {
++  base::ScopedNativeLibrary library(base::FilePath(L"kernel32.dll"));
++  // Get the function pointer for RegisterApplicationRestart.
++  RegisterApplicationRestartProc register_application_restart =
++      reinterpret_cast<RegisterApplicationRestartProc>(
++          library.GetFunctionPointer("RegisterApplicationRestart"));
++  if (!register_application_restart) {
++    LOG(WARNING) << "Cannot find RegisterApplicationRestart in kernel32.dll";
++    return;
++  }
+   // Restart Chrome if the computer is restarted as the result of an update.
+   // This could be extended to handle crashes, hangs, and patches.
+   const auto command_line_string =
+       GetRestartCommandLine(parsed_command_line).GetCommandLineString();
+-  HRESULT hr = ::RegisterApplicationRestart(
++  HRESULT hr = register_application_restart(
+       command_line_string.c_str(),
+       RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_PATCH);
+   if (FAILED(hr)) {
+diff --git a/chrome/chrome_elf/nt_registry/nt_registry.cc b/chrome/chrome_elf/nt_registry/nt_registry.cc
+index ec8323bb8dd58..9ec8532817963 100644
+--- a/chrome/chrome_elf/nt_registry/nt_registry.cc
++++ b/chrome/chrome_elf/nt_registry/nt_registry.cc
+@@ -60,9 +60,16 @@ bool IsThisProcSystem() {
+ bool IsThisProcWow64() {
+   // Using BOOL type for compat with IsWow64Process() system API.
+   BOOL is_wow64 = FALSE;
+-  if (!::IsWow64Process(::GetCurrentProcess(), &is_wow64)) {
++
++  // API might not exist, so dynamic lookup.
++  using IsWow64ProcessFunction = decltype(&IsWow64Process);
++  IsWow64ProcessFunction is_wow64_process =
++      reinterpret_cast<IsWow64ProcessFunction>(::GetProcAddress(
++          ::GetModuleHandle(L"kernel32.dll"), "IsWow64Process"));
++  if (!is_wow64_process)
++    return false;
++  if (!is_wow64_process(::GetCurrentProcess(), &is_wow64))
+     return false;
+-  }
+   return !!is_wow64;
+ }
+ 
+diff --git a/chrome/services/util_win/processor_metrics.cc b/chrome/services/util_win/processor_metrics.cc
+index 6b6e57dd98dd5..0029ff7d6857a 100644
+--- a/chrome/services/util_win/processor_metrics.cc
++++ b/chrome/services/util_win/processor_metrics.cc
+@@ -128,9 +128,20 @@ void RecordCetAvailability() {
+ 
+ void RecordEnclaveAvailabilityInternal(std::string_view type,
+                                        DWORD enclave_type) {
++  // This API does not appear to be exported from kernel32.dll on
++  // Windows 10.0.10240.
++  static auto is_enclave_type_supported_func =
++      reinterpret_cast<decltype(&IsEnclaveTypeSupported)>(::GetProcAddress(
++          ::GetModuleHandleW(L"kernel32.dll"), "IsEnclaveTypeSupported"));
++
++  bool is_supported = false;
++
++  if (is_enclave_type_supported_func) {
++    is_supported = is_enclave_type_supported_func(enclave_type);
++  }
++
+   base::UmaHistogramBoolean(
+-      base::StrCat({"Windows.Enclave.", type, ".Available"}),
+-      ::IsEnclaveTypeSupported(enclave_type));
++      base::StrCat({"Windows.Enclave.", type, ".Available"}), is_supported);
+ }
+ 
+ void RecordEnclaveAvailability() {

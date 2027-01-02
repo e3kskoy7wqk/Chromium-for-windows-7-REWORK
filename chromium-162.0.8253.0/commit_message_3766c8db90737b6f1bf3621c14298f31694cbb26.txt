@@ -1,0 +1,1 @@
+Remove pre-Win10 RS5 fallback in GetUniversalApiContractVersion()    2026/12/19 14:53:43    3766c8db90737b6f1bf3621c14298f31694cbb26

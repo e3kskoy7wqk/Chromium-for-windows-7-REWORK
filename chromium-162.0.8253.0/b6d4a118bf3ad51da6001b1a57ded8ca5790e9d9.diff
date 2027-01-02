@@ -1,0 +1,42 @@
+diff --git a/mojo/core/channel.h b/mojo/core/channel.h
+index c9cd66345a2897e66ac94f311de763056bd22b1c..a1c160f8b675905f7c3b2ba0c0058267d9b207b8 100644
+--- a/mojo/core/channel.h
++++ b/mojo/core/channel.h
+@@ -94,6 +94,37 @@ class MOJO_SYSTEM_IMPL_EXPORT Channel
+     };
+ 
+ #pragma pack(push, 1)
++
++#if BUILDFLAG(IS_WIN)
++    // Windows broker messages use the NORMAL header and its handle table.
++    struct Header {
++      // Message size in bytes, including the header.
++      uint32_t num_bytes;
++
++      // Total size of header, including extra header data (i.e. HANDLEs on
++      // windows).
++      uint16_t num_header_bytes;
++
++      MessageType message_type;
++
++      // Number of attached handles. May be less than the reserved handle
++      // storage size in this message on platforms that serialise handles as
++      // data (i.e. HANDLEs on Windows, Mach ports on OSX).
++      uint16_t num_handles;
++
++      char padding[6];
++    };
++
++    struct HandleEntry {
++      // The windows HANDLE. HANDLEs are guaranteed to fit inside 32-bits.
++      // See: https://msdn.microsoft.com/en-us/library/aa384203(VS.85).aspx
++      uint32_t handle;
++    };
++    static_assert(sizeof(HandleEntry) == 4,
++                  "sizeof(HandleEntry) must be 4 bytes");
++    static_assert(sizeof(Header) == 16);
++#endif
++
+     // Header used for all messages.
+     //
+     // Note: This struct *must* be forward and backward compatible. Changes are

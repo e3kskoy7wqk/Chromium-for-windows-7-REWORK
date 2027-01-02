@@ -1,0 +1,1 @@
+sandbox: Always return true from IsAppContainerSandboxSupported    2026/12/22 20:49:34    68768ec22f6e069cf7601a8a2712fc8106b3c073

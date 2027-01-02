@@ -1,0 +1,45 @@
+diff --git a/services/device/serial/serial_io_handler_win.cc b/services/device/serial/serial_io_handler_win.cc
+index 58a31a4cd6d24..334a57a6dfce3 100644
+--- a/services/device/serial/serial_io_handler_win.cc
++++ b/services/device/serial/serial_io_handler_win.cc
+@@ -219,6 +219,31 @@ void SerialIoHandlerWin::WriteImpl() {
+   }
+ }
+ 
++// This cancels ASYNCHRONOUS calls
++int apiCancelIoEx(HANDLE hFile, LPOVERLAPPED lpOverlapped)
++{
++    int iRc = -1;
++    BOOL bRc = FALSE;
++
++    typedef BOOL (WINAPI* CancelIoEx_t)(HANDLE hFile, LPOVERLAPPED lpOverlapped);
++    static CancelIoEx_t fnCancelIoEx = NULL;
++    static bool fnChecked = false;
++
++    if (!fnChecked)
++    {
++        HMODULE hKernel = GetModuleHandle(L"Kernel32.dll");
++        fnCancelIoEx = hKernel ? (CancelIoEx_t)GetProcAddress(hKernel, "CancelIoEx") : NULL;
++        fnChecked = true;
++    }
++
++    if (fnCancelIoEx)
++    {
++        bRc = fnCancelIoEx(hFile, lpOverlapped);
++        iRc = bRc ? 1 : 0;
++    }
++
++    return iRc;
++}
+ void SerialIoHandlerWin::CancelReadImpl() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(file().IsValid());
+@@ -233,7 +258,7 @@ void SerialIoHandlerWin::CancelReadImpl() {
+   // promptly with ERROR_OPERATION_ABORTED. ERROR_NOT_FOUND means the read has
+   // already completed and its completion packet is queued.
+   if (base::FeatureList::IsEnabled(features::kSerialIoHandlerWinCancelIoEx)) {
+-    if (!CancelIoEx(file().GetPlatformFile(), read_context_->GetOverlapped()) &&
++    if (!apiCancelIoEx(file().GetPlatformFile(), read_context_->GetOverlapped()) &&
+         GetLastError() != ERROR_NOT_FOUND) {
+       SERIAL_PLOG(DEBUG) << "Failed to cancel pending read";
+     }

@@ -1,0 +1,70 @@
+Subject: [PATCH] [Win7] Restore the legacy Gin configurable pool limit
+
+Adapt Chromium 3c7d24a0fd49's removed pre-8.1 policy to the existing
+fe275fc6cfda revert. Use the same runtime limit for Gin and PartitionAlloc.
+Keep ConfigurablePoolMaxSize() constexpr for the reservation offset table.
+The allocator test should exercise only supported runtime sizes.
+
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.h
+@@ -127,6 +127,19 @@
+   PA_ALWAYS_INLINE static constexpr size_t ConfigurablePoolMaxSize() {
+     return kConfigurablePoolMaxSize;
+   }
++
++  // Keep ConfigurablePoolMaxSize() constant for compile-time table sizing.
++  // On Windows before 8.1, address reservations incur page-table commit
++  // charges. Use the same 4 GiB limit as each of the two core pools.
++  PA_ALWAYS_INLINE static size_t ConfigurablePoolSizeLimit() {
++#if PA_BUILDFLAG(IS_WIN) && PA_CONFIG(DYNAMICALLY_SELECT_POOL_SIZE)
++    static_assert(kConfigurablePoolMaxSize == kCorePoolSize);
++    return CorePoolSize();
++#else
++    return kConfigurablePoolMaxSize;
++#endif
++  }
++
+   PA_ALWAYS_INLINE static constexpr size_t ConfigurablePoolMinSize() {
+     return kConfigurablePoolMinSize;
+   }
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_address_space.cc
+@@ -306,7 +306,7 @@
+ #endif
+ 
+   PA_CHECK(config.pool_base);
+-  PA_CHECK(config.size <= kConfigurablePoolMaxSize);
++  PA_CHECK(config.size <= ConfigurablePoolSizeLimit());
+   PA_CHECK(config.size >= kConfigurablePoolMinSize);
+   PA_CHECK(std::has_single_bit(config.size));
+   PA_CHECK(config.pool_base % config.size == 0);
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_unittest.cc
+@@ -7792,7 +7792,8 @@
+   // The rest is only applicable to 64-bit mode
+ #if PA_BUILDFLAG(PA_ARCH_CPU_64_BITS)
+   // Repeat the test for every possible Pool size
+-  const size_t max_pool_size = PartitionAddressSpace::ConfigurablePoolMaxSize();
++  const size_t max_pool_size =
++      PartitionAddressSpace::ConfigurablePoolSizeLimit();
+   const size_t min_pool_size = PartitionAddressSpace::ConfigurablePoolMinSize();
+   for (size_t pool_size = max_pool_size; pool_size >= min_pool_size;
+        pool_size /= 2) {
+diff --git a/gin/v8_initializer.cc b/gin/v8_initializer.cc
+--- a/gin/v8_initializer.cc
++++ b/gin/v8_initializer.cc
+@@ -615,8 +615,10 @@
+   // and Blink then creates the ArrayBuffer partition in that Pool.
+   v8::VirtualAddressSpace* sandbox_address_space =
+       v8::V8::GetSandboxAddressSpace();
++  // On legacy Windows, leave 4 GiB of the 8 GiB partial sandbox reservation
++  // for V8's pointer compression cage and use at most 4 GiB for ArrayBuffers.
+   const size_t max_pool_size = partition_alloc::internal::
+-      PartitionAddressSpace::ConfigurablePoolMaxSize();
++      PartitionAddressSpace::ConfigurablePoolSizeLimit();
+   const size_t min_pool_size = partition_alloc::internal::
+       PartitionAddressSpace::ConfigurablePoolMinSize();
+   size_t pool_size = max_pool_size;

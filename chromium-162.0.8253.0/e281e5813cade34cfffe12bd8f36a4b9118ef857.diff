@@ -1,0 +1,168 @@
+diff --git a/chrome/browser/chrome_browser_main_win.cc b/chrome/browser/chrome_browser_main_win.cc
+index 4d4ca48..4a305d3 100644
+--- a/chrome/browser/chrome_browser_main_win.cc
++++ b/chrome/browser/chrome_browser_main_win.cc
+@@ -464,7 +464,7 @@ void ReportParentProcessName() {
+       base::GetParentProcessId(base::GetCurrentProcessHandle());
+ 
+   base::Process process(
+-      base::Process::OpenWithAccess(ppid, PROCESS_QUERY_LIMITED_INFORMATION));
++      base::Process::OpenWithAccess(ppid, PROCESS_QUERY_INFORMATION));
+ 
+   if (process.IsValid()) {
+     const base::FilePath path =
+diff --git a/chrome/browser/default_browser/win/settings_window_finder_win.cc b/chrome/browser/default_browser/win/settings_window_finder_win.cc
+index 0cb2c88..5578280 100644
+--- a/chrome/browser/default_browser/win/settings_window_finder_win.cc
++++ b/chrome/browser/default_browser/win/settings_window_finder_win.cc
+@@ -52,7 +52,7 @@ base::WeakPtr<SettingsWindowFinderWin>& GetGlobalFinderInstance() {
+ base::Process OpenWindowProcess(HWND hwnd) {
+   // Enough for the pid and image path, plus SYNCHRONIZE to poll the exit.
+   static constexpr DWORD kWindowProcessAccess =
+-      PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
++      PROCESS_QUERY_INFORMATION | SYNCHRONIZE;
+ 
+   DWORD pid = 0;
+   if (!::GetWindowThreadProcessId(hwnd, &pid) || !pid) {
+diff --git a/chrome/browser/media/webrtc/desktop_capture_devices_util_win.cc b/chrome/browser/media/webrtc/desktop_capture_devices_util_win.cc
+index 5ee116a..d95eb9b 100644
+--- a/chrome/browser/media/webrtc/desktop_capture_devices_util_win.cc
++++ b/chrome/browser/media/webrtc/desktop_capture_devices_util_win.cc
+@@ -115,7 +115,7 @@ base::ProcessId GetGenericAppRootProcessId(
+   }
+ 
+   base::win::ScopedHandle parent_process_handle(OpenProcess(
+-      PROCESS_QUERY_LIMITED_INFORMATION, /*bInheritHandle=*/FALSE, parent_id));
++      PROCESS_QUERY_INFORMATION, /*bInheritHandle=*/FALSE, parent_id));
+   while (parent_process_handle.is_valid()) {
+     base::FilePath parent_path =
+         base::GetProcessExecutablePath(parent_process_handle.get());
+@@ -132,7 +132,7 @@ base::ProcessId GetGenericAppRootProcessId(
+ 
+     main_process_id_candidate = parent_id;
+     parent_id = base::GetParentProcessId(parent_process_handle.get());
+-    parent_process_handle.Set(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++    parent_process_handle.Set(OpenProcess(PROCESS_QUERY_INFORMATION,
+                                           /*bInheritHandle=*/FALSE, parent_id));
+   }
+ 
+@@ -152,7 +152,7 @@ base::ProcessId GetAppMainProcessId(intptr_t window_id) {
+   }
+ 
+   base::win::ScopedHandle process_handle(
+-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++      OpenProcess(PROCESS_QUERY_INFORMATION,
+                   /*bInheritHandle=*/FALSE, process_id));
+   if (!process_handle.is_valid()) {
+     RecordGetAppMainProcessIdResult(
+diff --git a/chrome/installer/setup/uninstall.cc b/chrome/installer/setup/uninstall.cc
+index 933abef..016ef39 100644
+--- a/chrome/installer/setup/uninstall.cc
++++ b/chrome/installer/setup/uninstall.cc
+@@ -163,7 +163,7 @@ class ProcessPathPrefixFilter : public base::ProcessFilter {
+   // base::ProcessFilter:
+   bool Includes(const base::ProcessEntry& entry) const override {
+     // Test if |entry|'s file path starts with the prefix we're looking for.
+-    base::Process process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++    base::Process process(::OpenProcess(PROCESS_QUERY_INFORMATION,
+                                         FALSE, entry.th32ProcessID));
+     if (!process.IsValid()) {
+       return false;
+diff --git a/chrome/updater/util/win_util.cc b/chrome/updater/util/win_util.cc
+index 46a12f5..3e56395 100644
+--- a/chrome/updater/util/win_util.cc
++++ b/chrome/updater/util/win_util.cc
+@@ -1052,7 +1052,7 @@ void StopProcessesUnderPath(const base::FilePath& path,
+         : path_prefix_(path_prefix) {}
+ 
+     bool Includes(const base::ProcessEntry& entry) const override {
+-      base::Process process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++      base::Process process(::OpenProcess(PROCESS_QUERY_INFORMATION,
+                                           false, entry.th32ProcessID));
+       if (!process.IsValid()) {
+         return false;
+diff --git a/components/device_signals/core/common/win/platform_utils_win.cc b/components/device_signals/core/common/win/platform_utils_win.cc
+index d063c4c..096341b 100644
+--- a/components/device_signals/core/common/win/platform_utils_win.cc
++++ b/components/device_signals/core/common/win/platform_utils_win.cc
+@@ -223,7 +223,7 @@ bool ResolvePath(const base::FilePath& file_path,
+ 
+ std::optional<base::FilePath> GetProcessExePath(base::ProcessId pid) {
+   base::Process process(
+-      ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
++      ::OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid));
+   if (!process.IsValid()) {
+     return std::nullopt;
+   }
+diff --git a/remoting/host/base/process_util.cc b/remoting/host/base/process_util.cc
+index f85414c..3a912c6 100644
+--- a/remoting/host/base/process_util.cc
++++ b/remoting/host/base/process_util.cc
+@@ -57,7 +57,7 @@ base::FilePath GetProcessImagePath(base::ProcessId pid) {
+   return process_image_path;
+ #elif BUILDFLAG(IS_WIN)
+   base::Process process =
+-      base::Process::OpenWithAccess(pid, PROCESS_QUERY_LIMITED_INFORMATION);
++      base::Process::OpenWithAccess(pid, PROCESS_QUERY_INFORMATION);
+   if (!process.IsValid()) {
+     PLOG(ERROR) << "OpenProcess failed";
+     return base::FilePath();
+diff --git a/base/process/process_handle_win.cc b/base/process/process_handle_win.cc
+index 0fc966235921c..88d7a078b184f 100644
+--- a/base/process/process_handle_win.cc
++++ b/base/process/process_handle_win.cc
+@@ -15,6 +15,8 @@
+ #include "base/files/file_path.h"
+ #include "base/scoped_clear_last_error.h"
+ #include "base/strings/string_view_util.h"
++#include "base/files/file_util.h"
++#include <psapi.h>
+ 
+ namespace base {
+ 
+@@ -67,7 +69,11 @@ FilePath GetProcessExecutablePath(ProcessHandle process) {
+   std::optional<ScopedClearLastError> preserve_error;
+   DWORD path_length = MAX_PATH;
+   auto path = HeapArray<wchar_t>::Uninit(path_length);
+-  if (!::QueryFullProcessImageNameW(process, 0, path.data(), &path_length)) {
++    decltype(QueryFullProcessImageName) *lpfnQueryFullProcessImageNameProc =
++      reinterpret_cast<decltype(QueryFullProcessImageName) *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueryFullProcessImageNameW"));
++    if (lpfnQueryFullProcessImageNameProc) {
++      // After Vista
++  if (!lpfnQueryFullProcessImageNameProc(process, 0, path.data(), &path_length)) {
+     if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+       preserve_error.emplace();
+       return FilePath();
+@@ -77,7 +83,7 @@ FilePath GetProcessExecutablePath(ProcessHandle process) {
+     // https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation
+     path_length = UNICODE_STRING_MAX_CHARS + 1;
+     path = HeapArray<wchar_t>::Uninit(path_length);
+-    if (!::QueryFullProcessImageNameW(process, 0, path.data(), &path_length)) {
++    if (!lpfnQueryFullProcessImageNameProc(process, 0, path.data(), &path_length)) {
+       preserve_error.emplace();
+       return FilePath();
+     }
+@@ -89,6 +95,23 @@ FilePath GetProcessExecutablePath(ProcessHandle process) {
+     preserve_error.emplace();
+   }
+   return result;
++    } else {
++    path_length = UNICODE_STRING_MAX_CHARS + 1;
++    path = HeapArray<wchar_t>::Uninit(path_length);
++    DWORD dwMaxSize = GetProcessImageFileNameW(process, path.data(), path_length);
++    if(!dwMaxSize) {
++      preserve_error.emplace();
++      return FilePath();
++    }
++  base::FilePath result;
++  if (!base::DevicePathToDriveLetterPath(
++          base::FilePath(as_string_view(path.first(dwMaxSize))), &result)) {
++    ::SetLastError(ERROR_FILE_NOT_FOUND);
++    preserve_error.emplace();
++  }
++
++  return result;
++    }
+ }
+ 
+ }  // namespace base

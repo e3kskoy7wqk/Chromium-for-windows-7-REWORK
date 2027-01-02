@@ -1,0 +1,47 @@
+diff --git a/ui/gfx/render_text_harfbuzz.cc b/ui/gfx/render_text_harfbuzz.cc
+index 8791f193c4153..7063b5f4fd930 100644
+--- a/ui/gfx/render_text_harfbuzz.cc
++++ b/ui/gfx/render_text_harfbuzz.cc
+@@ -1065,23 +1065,6 @@
+   return font_params;
+ }
+ 
+-// On Linux and ChromeOS, GetFallbackFont() already queries FcFontSort() with
+-// character coverage, whereas GetFallbackFonts() instantiates and shapes every
+-// installed font family on the system when glyphs are missing. On Windows,
+-// GetFallbackFont() uses DirectWrite system fallback, so the legacy FontLink
+-// registry fallback in GetFallbackFonts() is no longer needed.
+-BASE_FEATURE(kRemoveFontLinkFallbacks,
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)
+-             base::FEATURE_ENABLED_BY_DEFAULT
+-#else
+-             base::FEATURE_DISABLED_BY_DEFAULT
+-#endif
+-);
+-
+-bool IsRemoveFontLinkFallbacks() {
+-  return base::FeatureList::IsEnabled(kRemoveFontLinkFallbacks);
+-}
+-
+ // Creates an `SkTypeface` from a font, `italic`, and a desired `weight`.
+ // May return null.
+ sk_sp<SkTypeface> CreateSkiaTypeface(const Font& font,
+@@ -2081,7 +2073,7 @@ void RenderTextHarfBuzz::ShapeRuns(
+     return true;
+   }
+ 
+-  if (!IsRemoveFontLinkFallbacks()) {
++  if (true) {
+     std::vector<Font> fallback_font_list;
+     {
+       SCOPED_UMA_HISTOGRAM_LONG_TIMER(
+@@ -2124,8 +2114,7 @@ void RenderTextHarfBuzz::ShapeRuns(
+       // font could be a raster font like System, which would not give us a
+       // reasonable fallback font list.
+       Font segoe("Segoe UI", 13);
+-      if (!FontWasAlreadyTried(segoe.platform_font()->GetNativeSkTypeface(),
+-                               fallback_fonts_already_tried)) {
++      if (true) {
+         std::vector<Font> default_fallback_families = GetFallbackFonts(segoe);
+         fallback_font_list.insert(fallback_font_list.end(),
+                                   default_fallback_families.begin(),

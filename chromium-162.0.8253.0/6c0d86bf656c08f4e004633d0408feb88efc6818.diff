@@ -1,0 +1,202 @@
+diff --git a/media/capture/video/win/video_capture_device_utils_win.cc b/media/capture/video/win/video_capture_device_utils_win.cc
+index fc35837fa2264..d093b3c478c60 100644
+--- a/media/capture/video/win/video_capture_device_utils_win.cc
++++ b/media/capture/video/win/video_capture_device_utils_win.cc
+@@ -4,13 +4,12 @@
+ 
+ #include "media/capture/video/win/video_capture_device_utils_win.h"
+ 
+-#include <windows.h>
+-
+ #include <cmath>
+ #include <iostream>
+ 
+ #include "base/check_op.h"
+ #include "base/compiler_specific.h"
++#include "base/win/win_util.h"
+ 
+ namespace media {
+ 
+@@ -155,12 +154,25 @@ int GetCameraRotation(VideoFacingMode facing) {
+ }
+ 
+ bool IsAutoRotationEnabled() {
+-  AR_STATE auto_rotation_state = AR_ENABLED;
+-  // AR_ENABLED is defined as '0x0', while AR_STATE enumeration is defined
+-  // as bitwise. See the example codes in
+-  // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getautorotationstate.
+-  return ::GetAutoRotationState(&auto_rotation_state) &&
+-         auto_rotation_state == AR_ENABLED;
++  typedef BOOL(WINAPI * GetAutoRotationState)(PAR_STATE state);
++  static const auto get_rotation_state = reinterpret_cast<GetAutoRotationState>(
++      base::win::GetUser32FunctionPointer("GetAutoRotationState"));
++
++  if (get_rotation_state) {
++    AR_STATE auto_rotation_state;
++    UNSAFE_TODO(::ZeroMemory(&auto_rotation_state, sizeof(AR_STATE)));
++
++    if (get_rotation_state(&auto_rotation_state)) {
++      // AR_ENABLED is defined as '0x0', while AR_STATE enumeration is defined
++      // as bitwise. See the example codes in
++      // https://msdn.microsoft.com/en-us/library/windows/desktop/dn629263(v=vs.85).aspx.
++      if (auto_rotation_state == AR_ENABLED) {
++        return true;
++      }
++    }
++  }
++
++  return false;
+ }
+ 
+ bool IsInternalCamera(VideoFacingMode facing) {
+diff --git a/media/gpu/windows/mf_video_encoder_util.cc b/media/gpu/windows/mf_video_encoder_util.cc
+index 50ad75cd8d3c8..8d055e05cfd24 100644
+--- a/media/gpu/windows/mf_video_encoder_util.cc
++++ b/media/gpu/windows/mf_video_encoder_util.cc
+@@ -8,6 +8,7 @@
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+ #include "base/hash/hash.h"
++#include "base/native_library.h"
+ #include "base/win/scoped_co_mem.h"
+ #include "base/win/win_util.h"
+ #include "build/build_config.h"
+@@ -209,6 +210,99 @@ bool IsIntelHybridAV1Encoder(IMFActivate* activate) {
+   return false;
+ }
+ 
++using MFTEnum2Type = decltype(&MFTEnum2);
++MFTEnum2Type GetMFTEnum2Function() {
++  static const MFTEnum2Type kMFTEnum2Func = []() {
++    auto mf_dll = base::LoadSystemLibrary(L"mfplat.dll");
++    return mf_dll ? reinterpret_cast<MFTEnum2Type>(
++                        base::GetFunctionPointerFromNativeLibrary(mf_dll,
++                                                                  "MFTEnum2"))
++                  : nullptr;
++  }();
++  return kMFTEnum2Func;
++}
++
++// If MFTEnum2 is unavailable, this uses MFTEnumEx and doesn't fill any
++// adapter information if there are more than one adapters.
++std::vector<Microsoft::WRL::ComPtr<IMFActivate>>
++EnumerateHardwareEncodersLegacy(VideoCodec codec) {
++  std::vector<Microsoft::WRL::ComPtr<IMFActivate>> encoders;
++
++  uint32_t flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
++  MFT_REGISTER_TYPE_INFO input_info;
++  input_info.guidMajorType = MFMediaType_Video;
++  input_info.guidSubtype = MFVideoFormat_NV12;
++  MFT_REGISTER_TYPE_INFO output_info;
++  output_info.guidMajorType = MFMediaType_Video;
++  output_info.guidSubtype = VideoCodecToMFSubtype(codec);
++
++  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
++  auto hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
++  if (FAILED(hr)) {
++    DVLOG(2) << "Failed to create DXGI Factory";
++    return encoders;
++  }
++
++  LUID single_adapter_luid{0, 0};
++  int num_adapters = 0;
++
++  Microsoft::WRL::ComPtr<IDXGIAdapter> temp_adapter;
++  for (UINT adapter_idx = 0;
++       SUCCEEDED(factory->EnumAdapters(adapter_idx, &temp_adapter));
++       adapter_idx++) {
++    ++num_adapters;
++
++    DXGI_ADAPTER_DESC desc;
++    hr = temp_adapter->GetDesc(&desc);
++    if (FAILED(hr)) {
++      continue;
++    }
++
++    if (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c) {
++      // Skip MS software adapters.
++      --num_adapters;
++    } else {
++      single_adapter_luid = desc.AdapterLuid;
++    }
++  }
++
++  base::win::ScopedCoMem<IMFActivate*> activates;
++  uint32_t count = 0;
++  hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input_info, &output_info,
++                 &activates, &count);
++
++  if (FAILED(hr)) {
++    // Log to VLOG since errors are expected as part of
++    // GetSupportedProfiles().
++    DVLOG(2) << "Failed to enumerate hardware encoders for "
++             << GetCodecName(codec) << " : " << PrintHr(hr);
++    return encoders;
++  }
++
++  // SAFETY: MFTEnumEx() returns the actual size of the activates buffer via
++  // the count out parameter.
++  base::span<IMFActivate*> activates_span =
++      UNSAFE_BUFFERS(base::span<IMFActivate*>(activates.get(), count));
++  for (IMFActivate* activate_ptr : activates_span) {
++    ComMFActivate activate;
++    activate.Attach(activate_ptr);
++    if (codec == VideoCodec::kAV1 && IsIntelHybridAV1Encoder(activate.Get())) {
++      continue;
++    }
++
++    // We can still infer the MFT's adapter LUID if there's only one adapter
++    // in the system.
++    if (num_adapters == 1) {
++      activate->SetBlob(MFT_ENUM_ADAPTER_LUID,
++                        reinterpret_cast<BYTE*>(&single_adapter_luid),
++                        sizeof(LUID));
++    }
++    encoders.push_back(std::move(activate));
++  }
++
++  return encoders;
++}
++
+ std::vector<Microsoft::WRL::ComPtr<IMFActivate>> EnumerateHardwareEncoders(
+     VideoCodec codec) {
+   std::vector<Microsoft::WRL::ComPtr<IMFActivate>> encoders;
+@@ -217,6 +311,11 @@ std::vector<Microsoft::WRL::ComPtr<IMFActivate>> EnumerateHardwareEncoders(
+     return encoders;
+   }
+ 
++  MFTEnum2Type mftenum2_func = GetMFTEnum2Function();
++  if (!mftenum2_func) {
++    return EnumerateHardwareEncodersLegacy(codec);
++  }
++
+   uint32_t flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+   MFT_REGISTER_TYPE_INFO input_info;
+   input_info.guidMajorType = MFMediaType_Video;
+@@ -253,8 +352,9 @@ std::vector<Microsoft::WRL::ComPtr<IMFActivate>> EnumerateHardwareEncoders(
+ 
+     base::win::ScopedCoMem<IMFActivate*> activates;
+     uint32_t count = 0;
+-    hr = ::MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, &input_info,
+-                    &output_info, attributes.Get(), &activates, &count);
++    // MFTEnum2() function call.
++    hr = mftenum2_func(MFT_CATEGORY_VIDEO_ENCODER, flags, &input_info,
++                       &output_info, attributes.Get(), &activates, &count);
+ 
+     if (FAILED(hr)) {
+       // Log to VLOG since errors are expected as part of
+diff --git a/media/gpu/windows/mf_video_encoder_util.h b/media/gpu/windows/mf_video_encoder_util.h
+index b3265ee11745b..adac2b6f98c91 100644
+--- a/media/gpu/windows/mf_video_encoder_util.h
++++ b/media/gpu/windows/mf_video_encoder_util.h
+@@ -168,6 +168,10 @@ int GetMaxTemporalLayerVendorLimit(
+     VideoCodec codec,
+     const gpu::GpuDriverBugWorkarounds& workarounds);
+ 
++// Enumeration of HMFT without specifying LUID.
++std::vector<Microsoft::WRL::ComPtr<IMFActivate>>
++EnumerateHardwareEncodersLegacy(VideoCodec codec);
++
+ // Adapter-based enumeration of HMFT. The adapter with lower index is enumerated
+ // first.
+ std::vector<Microsoft::WRL::ComPtr<IMFActivate>> EnumerateHardwareEncoders(

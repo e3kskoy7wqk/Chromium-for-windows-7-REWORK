@@ -1,0 +1,54 @@
+diff --git a/media/gpu/windows/mf_video_processor_accelerator.cc b/media/gpu/windows/mf_video_processor_accelerator.cc
+index 93f045c2546b6..042af81b5168d 100644
+--- a/media/gpu/windows/mf_video_processor_accelerator.cc
++++ b/media/gpu/windows/mf_video_processor_accelerator.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <mfapi.h>
+ 
++#include "base/win/windows_version.h"
+ #include "media/base/win/mf_helpers.h"
+ 
+ namespace media {
+@@ -33,6 +34,17 @@ bool MediaFoundationVideoProcessorAccelerator::Initialize(
+ 
+ bool MediaFoundationVideoProcessorAccelerator::InitializeVideoProcessor(
+     const Config& config) {
++  if (base::win::GetVersion() < base::win::Version::WIN10_RS5) {
++    DCHECK(config.output_format != PIXEL_FORMAT_ABGR);
++    DCHECK(config.output_format != PIXEL_FORMAT_XBGR);
++    if (config.output_format == PIXEL_FORMAT_ABGR ||
++        config.output_format == PIXEL_FORMAT_XBGR) {
++      VLOG(ERROR)
++          << "Video processor cannot output BGR textures on this OS version";
++      return E_UNEXPECTED;
++    }
++  }
++
+   HRESULT hr =
+       CoCreateInstance(CLSID_VideoProcessorMFT, nullptr, CLSCTX_INPROC_SERVER,
+                        IID_PPV_ARGS(&video_processor_));
+diff --git a/media/gpu/windows/supported_profile_helpers.cc b/media/gpu/windows/supported_profile_helpers.cc
+index 5bf4ef88d5e6b..ba24e839e64b0 100644
+--- a/media/gpu/windows/supported_profile_helpers.cc
++++ b/media/gpu/windows/supported_profile_helpers.cc
+@@ -11,6 +11,7 @@
+ #include "base/check.h"
+ #include "base/feature_list.h"
+ #include "base/trace_event/trace_event.h"
++#include "base/win/windows_version.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/supported_video_decoder_config.h"
+ #include "media/base/video_codecs.h"
+@@ -482,8 +483,10 @@ SupportedResolutionRangeMap GetSupportedD3DVideoDecoderResolutions(
+         continue;
+       }
+ 
++      // RS3 has issues with VP9.2 decoding. See https://crbug.com/937108.
+       if (!workarounds.disable_accelerated_vp9_profile2_decode &&
+-          profile_id == D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2) {
++          profile_id == D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2 &&
++          base::win::GetVersion() != base::win::Version::WIN10_RS3) {
+         if (auto result = GetResolutionsForGUID(video_device_wrapper,
+                                                 profile_id, DXGI_FORMAT_P010)) {
+           result->min_resolution = kVp9MinResolution;

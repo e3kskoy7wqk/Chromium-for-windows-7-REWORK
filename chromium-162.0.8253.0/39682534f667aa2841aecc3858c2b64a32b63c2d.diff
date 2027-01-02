@@ -1,0 +1,120 @@
+diff --git a/content/app/initialize_mojo_core.cc b/content/app/initialize_mojo_core.cc
+index e9e9657f4a06d0e349df6d356628d162e7cad704..4a510aff9970cc2658d18555eb1354f20bc6c49d 100644
+--- a/content/app/initialize_mojo_core.cc
++++ b/content/app/initialize_mojo_core.cc
+@@ -104,7 +104,8 @@ void InitializeMojoCore() {
+         mojo::PlatformChannel::RecoverPassedEndpointFromString(
+             command_line.GetSwitchValueASCII(
+                 switches::kSharedMemoryBrokerHandle)),
+-        /*wait_for_channel_handle=*/false);
++        /*wait_for_channel_handle=*/!command_line.HasSwitch(
++            mojo::PlatformChannel::kHandleSwitch));
+ #else
+     mojo::core::InstallMojoIpczBaseSharedMemoryHooks();
+ #endif
+diff --git a/content/browser/child_process_launcher_helper.cc b/content/browser/child_process_launcher_helper.cc
+index 6b034118f908ba5891a0d0a10d15a0fd1190f6b0..29b8dde396c5c3b220a6295ef0fd3b36ef7f0130 100644
+--- a/content/browser/child_process_launcher_helper.cc
++++ b/content/browser/child_process_launcher_helper.cc
+@@ -303,9 +303,11 @@ void ChildProcessLauncherHelper::LaunchOnLauncherThread() {
+   mojo_channel_.emplace();
+ #else   // BUILDFLAG(IS_FUCHSIA)
+   mojo_named_channel_ = CreateNamedPlatformChannelOnLauncherThread();
++#if !BUILDFLAG(IS_WIN)
+   if (!mojo_named_channel_) {
+     mojo_channel_.emplace();
+   }
++#endif  // !BUILDFLAG(IS_WIN)
+ #endif  //  BUILDFLAG(IS_FUCHSIA)
+ 
+   begin_launch_time_ = base::TimeTicks::Now();
+diff --git a/content/browser/child_process_launcher_helper_win.cc b/content/browser/child_process_launcher_helper_win.cc
+index eea20b97236efd9b8af06d48c54864d92dd8f049..e280e2186a9febfe177c430bb4935bf19a79d8a2 100644
+--- a/content/browser/child_process_launcher_helper_win.cc
++++ b/content/browser/child_process_launcher_helper_win.cc
+@@ -151,8 +151,6 @@ bool ChildProcessLauncherHelper::BeforeLaunchOnLauncherThread(
+         switches::kPinUser32AndGdi32InAvailabilityCheck);
+   }
+   if (!options->elevated) {
+-    mojo_channel_->PrepareToPassRemoteEndpoint(&options->handles_to_inherit,
+-                                               command_line());
+     if (base::win::GetVersion() < base::win::Version::WIN8_1 &&
+         !sandbox::policy::IsUnsandboxedSandboxType(
+             sandbox::policy::SandboxTypeFromCommandLine(*command_line()))) {
+@@ -162,6 +160,13 @@ bool ChildProcessLauncherHelper::BeforeLaunchOnLauncherThread(
+           switches::kSharedMemoryBrokerHandle,
+           shared_memory_broker_channel_->PrepareToPassRemoteEndpoint(*options));
+     }
++    // Only the bootstrap pipe is inherited on XP when using the broker.
++    if (!shared_memory_broker_channel_ ||
++        base::win::GetVersion() >= base::win::Version::VISTA) {
++      mojo_channel_.emplace();
++      mojo_channel_->PrepareToPassRemoteEndpoint(&options->handles_to_inherit,
++                                                 command_line());
++    }
+   }
+   return true;
+ }
+@@ -211,9 +216,20 @@ void ChildProcessLauncherHelper::FinishStartSandboxedProcessOnLauncherThread(
+   if (shared_memory_broker_channel_) {
+     shared_memory_broker_channel_->RemoteProcessLaunchAttempted();
+     if (process.IsValid()) {
++      mojo::PlatformChannelEndpoint inviter_endpoint;
++      if (!mojo_channel_) {
++        // Sync connections usurp the passed endpoint and use it for the sync broker
++        // channel. A new channel is created here for the ipcz transport and sent over
++        // a sync broker message to the client.
++        mojo::PlatformChannel node_channel(
++            mojo::PlatformChannel::Mode::kBrokerTransfer);
++        inviter_endpoint = node_channel.TakeRemoteEndpoint();
++        mojo_channel_.emplace(std::move(node_channel));
++      }
+       mojo::core::StartSharedMemoryBroker(
+-          process.Duplicate(), shared_memory_broker_channel_->TakeLocalEndpoint(),
+-          mojo::PlatformChannelEndpoint());
++          process.Duplicate(),
++          shared_memory_broker_channel_->TakeLocalEndpoint(),
++          std::move(inviter_endpoint));
+     }
+     shared_memory_broker_channel_.reset();
+   }
+diff --git a/content/child/child_thread_impl.cc b/content/child/child_thread_impl.cc
+index 58d5207caea06d47cc84f5a2a1e98df95e3a4a12..7e0ddedeac1098fe326ad009cc056e969d21ae00 100644
+--- a/content/child/child_thread_impl.cc
++++ b/content/child/child_thread_impl.cc
+@@ -59,6 +59,7 @@
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "ipc/ipc_channel_proxy.h"
++#include "mojo/core/embedder/embedder.h"
+ #include "mojo/core/embedder/scoped_ipc_support.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+@@ -243,6 +244,13 @@ mojo::IncomingInvitation InitializeMojoIPCChannel() {
+           mojo::PlatformChannel::kHandleSwitch)) {
+     endpoint = mojo::PlatformChannel::RecoverPassedEndpointFromCommandLine(
+         *base::CommandLine::ForCurrentProcess());
++  } else if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++                 switches::kSharedMemoryBrokerHandle)) {
++    endpoint = mojo::core::GetInviterEndpoint();
++    if (!endpoint.is_valid()) {
++      DVLOG(1) << "Cannot connect to invalid inviter channel.";
++      base::Process::TerminateCurrentProcessImmediately(0);
++    }
+   } else {
+     // If this process is elevated, it will have a pipe path passed on the
+     // command line.
+diff --git a/content/public/common/content_switches.cc b/content/public/common/content_switches.cc
+index aeac23f9b372f127d7ee531748c1f3438bed5e42..2043e9b95a0e71306d6556670cff0c039cc5d5ab 100644
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -942,7 +942,8 @@ const char kEnableWin7WebRtcHWH264Decoding[] =
+ // This switch allows us to pass the shared memory handle to the renderer.
+ const char kFontCacheSharedHandle[] = "font-cache-shared-handle";
+ 
+-// Inherited client pipe for brokered shared memory allocations before Win8.1.
++// Inherited broker pipe for shared memory allocations before Windows 8.1.
++// On XP its first message also carries the main Mojo endpoint.
+ const char kSharedMemoryBrokerHandle[] = "shared-memory-broker-handle";
+ 
+ // Raise the timer interrupt frequency in all Chrome processes, for experimental

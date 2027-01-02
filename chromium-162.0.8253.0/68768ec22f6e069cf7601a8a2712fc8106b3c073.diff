@@ -1,0 +1,201 @@
+diff --git a/sandbox/features.cc b/sandbox/features.cc
+index f0e9f060403ca..1ed46ef1522d8 100644
+--- a/sandbox/features.cc
++++ b/sandbox/features.cc
+@@ -4,11 +4,19 @@
+ 
+ #include "sandbox/features.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "base/win/windows_version.h"
++#endif
++
+ namespace sandbox::features {
+ #if BUILDFLAG(IS_WIN)
+ bool IsAppContainerSandboxSupported() {
+-  // TODO(crbug.com/597405591): Remove this helper once all callers are removed.
+-  return true;
++  // Some APIs used for LPAC are unsupported below Windows 10 RS2 (1703 build
++  // 15063). In addition, it is not possible to apply process mitigations to an
++  // app container process until RS5. Place a check here in a central place.
++  static const bool supported =
++      base::win::GetVersion() >= base::win::Version::WIN10_RS5;
++  return supported;
+ }
+ #endif
+ }  // namespace sandbox::features
+diff --git a/sandbox/policy/features.cc b/sandbox/policy/features.cc
+index 43c188b893e53..fa5b4cbbc4508 100644
+--- a/sandbox/policy/features.cc
++++ b/sandbox/policy/features.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
++#include "sandbox/features.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "base/win/windows_version.h"
+@@ -157,7 +158,14 @@ bool IsNetworkSandboxSupported() {
+   // and also works in the LPAC sandbox.
+   static const bool supported =
+       base::win::GetVersion() >= base::win::Version::WIN10_20H1;
+-  return supported;
++  if (!supported) {
++    return false;
++  }
++
++  // App container must be already supported on 20H1, but double check it here.
++  CHECK(sandbox::features::IsAppContainerSandboxSupported());
++
++  return true;
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+diff --git a/sandbox/policy/features.h b/sandbox/policy/features.h
+index e7c7ac9b04ed9..c78435ac97af7 100644
+--- a/sandbox/policy/features.h
++++ b/sandbox/policy/features.h
+@@ -67,9 +67,9 @@ SANDBOX_POLICY_EXPORT BASE_DECLARE_FEATURE(kRestrictCloneParameters);
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+ #if BUILDFLAG(IS_WIN)
+-// Returns whether the network sandbox is supported on the current Windows
+-// platform. The Network Service requires newer Windows APIs to function
+-// correctly when sandboxed.
++// Returns whether the network sandbox is supported. This is different from
++// IsAppContainerSandboxSupported as the Network Service uses some newer APIs to
++// correctly function when sandboxed.
+ SANDBOX_POLICY_EXPORT bool IsNetworkSandboxSupported();
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+diff --git a/sandbox/win/src/app_container_unittest.cc b/sandbox/win/src/app_container_unittest.cc
+index c11e86831f6f1..6bd11f270227b 100644
+--- a/sandbox/win/src/app_container_unittest.cc
++++ b/sandbox/win/src/app_container_unittest.cc
+@@ -21,6 +21,7 @@
+ #include "base/win/security_util.h"
+ #include "base/win/sid.h"
+ #include "build/build_config.h"
++#include "sandbox/features.h"
+ #include "sandbox/win/src/app_container_base.h"
+ #include "sandbox/win/src/security_capabilities.h"
+ #include "sandbox/win/src/win_utils.h"
+@@ -257,6 +258,9 @@ void CheckLowBoxToken(AppContainerBase* container,
+ }  // namespace
+ 
+ TEST(AppContainerTest, SecurityCapabilities) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   // This isn't a valid package SID but it doesn't matter for this test.
+   base::win::Sid package_sid(base::win::WellKnownSid::kNull);
+ 
+@@ -277,6 +281,9 @@ TEST(AppContainerTest, SecurityCapabilities) {
+ }
+ 
+ TEST(AppContainerTest, CreateAndDeleteAppContainerProfile) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   std::wstring package_name = GenerateRandomPackageName();
+   EXPECT_FALSE(ProfileExist(package_name));
+   std::unique_ptr<AppContainerBase> profile_container =
+@@ -289,6 +296,9 @@ TEST(AppContainerTest, CreateAndDeleteAppContainerProfile) {
+ }
+ 
+ TEST(AppContainerTest, CreateAndOpenAppContainer) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   std::wstring package_name = GenerateRandomPackageName();
+   EXPECT_FALSE(ProfileExist(package_name));
+   std::unique_ptr<AppContainerBase> profile_container =
+@@ -309,6 +319,9 @@ TEST(AppContainerTest, CreateAndOpenAppContainer) {
+ }
+ 
+ TEST(AppContainerTest, ReOpenAppContainerProfile) {
++  if (!features::IsAppContainerSandboxSupported()) {
++    return;
++  }
+   std::wstring package_name = GenerateRandomPackageName();
+   EXPECT_FALSE(ProfileExist(package_name));
+   std::unique_ptr<AppContainerBase> profile_container =
+@@ -326,6 +339,8 @@ TEST(AppContainerTest, ReOpenAppContainerProfile) {
+ }
+ 
+ TEST(AppContainerTest, SetLowPrivilegeAppContainer) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
+   std::wstring package_name = GenerateRandomPackageName();
+   std::unique_ptr<AppContainerBase> container =
+       AppContainerBase::Open(package_name);
+@@ -335,6 +350,9 @@ TEST(AppContainerTest, SetLowPrivilegeAppContainer) {
+ }
+ 
+ TEST(AppContainerTest, OpenAppContainerAndGetSecurityCapabilities) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   std::wstring package_name = GenerateRandomPackageName();
+   std::unique_ptr<AppContainerBase> container =
+       AppContainerBase::Open(package_name);
+@@ -360,6 +378,9 @@ TEST(AppContainerTest, OpenAppContainerAndGetSecurityCapabilities) {
+ }
+ 
+ TEST(AppContainerTest, AccessCheckFile) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   // We don't need a valid profile to do the access check tests.
+   std::wstring package_name = GenerateRandomPackageName();
+   std::unique_ptr<AppContainerBase> container =
+@@ -385,6 +406,8 @@ TEST(AppContainerTest, AccessCheckFile) {
+                   base::win::WellKnownSid::kAllApplicationPackages,
+                   GENERIC_READ | GENERIC_EXECUTE,
+                   FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE);
++  if (!features::IsAppContainerSandboxSupported())
++    return;
+   container->SetEnableLowPrivilegeAppContainer(true);
+   AccessCheckFile(container.get(), path,
+                   base::win::WellKnownSid::kAllApplicationPackages,
+@@ -395,6 +418,9 @@ TEST(AppContainerTest, AccessCheckFile) {
+ }
+ 
+ TEST(AppContainerTest, AccessCheckRegistry) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   // We don't need a valid profile to do the access check tests.
+   std::wstring package_name = GenerateRandomPackageName();
+   std::unique_ptr<AppContainerBase> container =
+@@ -423,6 +449,9 @@ TEST(AppContainerTest, AccessCheckRegistry) {
+ }
+ 
+ TEST(AppContainerTest, ImpersonationCapabilities) {
++  if (!features::IsAppContainerSandboxSupported())
++    return;
++
+   std::wstring package_name = GenerateRandomPackageName();
+   std::unique_ptr<AppContainerBase> container =
+       AppContainerBase::Open(package_name);
+@@ -459,6 +488,9 @@ TEST(AppContainerTest, ImpersonationCapabilities) {
+ }
+ 
+ TEST(AppContainerTest, BuildImpersonationToken) {
++  if (!features::IsAppContainerSandboxSupported()) {
++    return;
++  }
+   std::optional<base::win::AccessToken> base_token =
+       base::win::AccessToken::FromCurrentProcess(
+           /*impersonation=*/false, TOKEN_DUPLICATE);
+@@ -476,6 +508,9 @@ TEST(AppContainerTest, BuildImpersonationToken) {
+ }
+ 
+ TEST(AppContainerTest, BuildPrimaryToken) {
++  if (!features::IsAppContainerSandboxSupported()) {
++    return;
++  }
+   std::optional<base::win::AccessToken> base_token =
+       base::win::AccessToken::FromCurrentProcess(
+           /*impersonation=*/false, TOKEN_DUPLICATE);

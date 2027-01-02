@@ -1,0 +1,20 @@
+Subject: [PATCH] [V8] Default to the smaller cppgc cage on Windows x64
+
+Apply from the Chromium src root. Adapt V8 0491b409a275 for Windows x64.
+The compression shift is a build-time choice, not a runtime OS check.
+Keep cppgc pointer compression and the V8 sandbox enabled.
+
+diff --git a/v8/gni/v8.gni b/v8/gni/v8.gni
+--- a/v8/gni/v8.gni
++++ b/v8/gni/v8.gni
+@@ -261,7 +261,9 @@
+ 
+   # Enable support for larger cages, up to 16GB.
+   # iOS cannot mmap above 8GB, so use the smaller cage.
+-  cppgc_enable_larger_cage = !is_ios
++  # Windows cannot unmap the unused half of the cppgc reservation, and
++  # pre-8.1 systems charge commit for its page tables even before use.
++  cppgc_enable_larger_cage = !is_ios && !(is_win && v8_current_cpu == "x64")
+ 
+   # Enable advanced BigInt algorithms, costing about 10-30 KB binary size
+   # depending on platform. Disabled on Android to save binary size.

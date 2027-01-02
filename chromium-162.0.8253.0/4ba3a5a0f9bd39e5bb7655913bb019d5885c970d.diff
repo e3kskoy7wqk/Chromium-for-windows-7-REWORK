@@ -1,0 +1,78 @@
+diff --git a/base/win/access_token_unittest.cc b/base/win/access_token_unittest.cc
+index 3c12f03f58898..129fe1cb8827f 100644
+--- a/base/win/access_token_unittest.cc
++++ b/base/win/access_token_unittest.cc
+@@ -20,19 +20,9 @@
+ #include "base/win/scoped_handle.h"
+ #include "base/win/security_util.h"
+ #include "base/win/win_util.h"
++#include "base/win/windows_version.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+-extern "C" NTSTATUS WINAPI
+-NtCreateLowBoxToken(OUT PHANDLE token,
+-                    IN HANDLE original_handle,
+-                    IN ACCESS_MASK access,
+-                    IN PVOID object_attribute,
+-                    IN PSID appcontainer_sid,
+-                    IN DWORD capability_count,
+-                    IN PSID_AND_ATTRIBUTES capabilities,
+-                    IN DWORD handle_count,
+-                    IN PHANDLE handles);
+-
+ namespace base::win {
+ 
+ namespace {
+@@ -320,7 +310,22 @@ void CheckAccessTokenPrivilege(LPCWSTR name, DWORD attributes, bool enabled) {
+   EXPECT_EQ(enabled, priv.IsEnabled());
+ }
+ 
++typedef NTSTATUS(WINAPI* NtCreateLowBoxToken)(OUT PHANDLE token,
++                                              IN HANDLE original_handle,
++                                              IN ACCESS_MASK access,
++                                              IN PVOID object_attribute,
++                                              IN PSID appcontainer_sid,
++                                              IN DWORD capabilityCount,
++                                              IN PSID_AND_ATTRIBUTES
++                                                  capabilities,
++                                              IN DWORD handle_count,
++                                              IN PHANDLE handles);
++
+ void CompareAppContainer(const Sid& package_sid, const std::vector<Sid>& caps) {
++  static NtCreateLowBoxToken pNtCreateLowBoxToken =
++      reinterpret_cast<NtCreateLowBoxToken>(::GetProcAddress(
++          ::GetModuleHandle(L"ntdll.dll"), "NtCreateLowBoxToken"));
++  ASSERT_TRUE(pNtCreateLowBoxToken);
+   ATL::CTokenGroups capabilities;
+   for (const Sid& cap : caps) {
+     capabilities.Add(ATL::CSid(static_cast<SID*>(cap.GetPSID())),
+@@ -332,7 +337,7 @@ void CompareAppContainer(const Sid& package_sid, const std::vector<Sid>& caps) {
+   PTOKEN_GROUPS cap_groups =
+       const_cast<PTOKEN_GROUPS>(capabilities.GetPTOKEN_GROUPS());
+   HANDLE tmp_token;
+-  NTSTATUS status = ::NtCreateLowBoxToken(
++  NTSTATUS status = pNtCreateLowBoxToken(
+       &tmp_token, process_token.GetHandle(), TOKEN_ALL_ACCESS, nullptr,
+       package_sid.GetPSID(), cap_count,
+       cap_count > 0 ? cap_groups->Groups : nullptr, 0, nullptr);
+diff --git a/base/win/win_util.cc b/base/win/win_util.cc
+index 52094d6c58e44..7a06bac75b8d3 100644
+--- a/base/win/win_util.cc
++++ b/base/win/win_util.cc
+@@ -459,8 +459,14 @@ bool SetProcessPowerThrottlingState(HANDLE process,
+ bool& IsDeviceFormConvertible() {
+   static bool is_convertible = [] {
+     DWORD deviceForm = DEVICEFAMILYDEVICEFORM_UNKNOWN;
+-    ::RtlGetDeviceFamilyInfoEnum(/*pullUAPInfo=*/nullptr,
+-                                 /*pulDeviceFamily=*/nullptr, &deviceForm);
++    using lpfnRtlGetDeviceFamilyInfo =
++        VOID(WINAPI*)(ULONGLONG*, DWORD*, DWORD*);
++    static const lpfnRtlGetDeviceFamilyInfo get_device_family_info_fn =
++        reinterpret_cast<lpfnRtlGetDeviceFamilyInfo>(::GetProcAddress(
++            ::GetModuleHandle(L"ntdll.dll"), "RtlGetDeviceFamilyInfoEnum"));
++    PCHECK(get_device_family_info_fn);
++    get_device_family_info_fn(/*pullUAPInfo=*/nullptr,
++                              /*pulDeviceFamily=*/nullptr, &deviceForm);
+ 
+     // Is not reliable for all devices. Surface Book 3 for instance has Chassis
+     // Type 9 (Laptop) and DeviceForm 0 (Unknown).

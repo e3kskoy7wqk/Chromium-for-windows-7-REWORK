@@ -1,0 +1,13 @@
+diff --git a/media/gpu/windows/d3d11_video_device_format_support.cc b/media/gpu/windows/d3d11_video_device_format_support.cc
+index 4f2401a47704a..27a9c7a1557c5 100644
+--- a/media/gpu/windows/d3d11_video_device_format_support.cc
++++ b/media/gpu/windows/d3d11_video_device_format_support.cc
+@@ -20,7 +20,7 @@ bool FormatSupportChecker::Initialize() {
+   if (!device_)
+     return false;
+ 
+-  ComD3D11VideoDevice1 video_device;
++  Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device;
+   if (!SUCCEEDED(device_.As(&video_device))) {
+     return false;
+   }

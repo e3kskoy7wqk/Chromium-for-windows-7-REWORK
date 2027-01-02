@@ -1,0 +1,364 @@
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+index 371861e2cbcbb..10e200e85ba4c 100644
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -1641,7 +1641,9 @@ void BrowserMainLoop::PostCreateThreadsImpl() {
+   // all CDMs are part of the OS, so no file checks are involved.
+   CdmRegistry::GetInstance()->Init();
+ 
+-  FontUniqueNameLookup::GetInstance();
++  if (base::FeatureList::IsEnabled(features::kFontSrcLocalMatching)) {
++    FontUniqueNameLookup::GetInstance();
++  }
+ #endif
+ 
+ #if defined(ENABLE_IPC_FUZZER)
+diff --git a/content/browser/font_unique_name_lookup/font_unique_name_browsertest.cc b/content/browser/font_unique_name_lookup/font_unique_name_browsertest.cc
+index 7aa4b08c05139..0463a92a98fef 100644
+--- a/content/browser/font_unique_name_lookup/font_unique_name_browsertest.cc
++++ b/content/browser/font_unique_name_lookup/font_unique_name_browsertest.cc
+@@ -10,6 +10,7 @@
+ #include "build/build_config.h"
+ #include "content/browser/devtools/protocol/devtools_protocol_test_support.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "content/common/features.h"
+ #include "content/public/test/browser_test.h"
+ #include "content/public/test/browser_test_utils.h"
+ #include "content/public/test/content_browser_test_utils.h"
+@@ -93,6 +94,7 @@ class FontUniqueNameBrowserTest : public DevToolsProtocolTest {
+  public:
+   void SetUpCommandLine(base::CommandLine* command_line) override {
+     DevToolsProtocolTest::SetUpCommandLine(command_line);
++    feature_list_.InitAndEnableFeature(features::kFontSrcLocalMatching);
+   }
+ 
+   void LoadAndWait(const std::string& url) {
+diff --git a/content/browser/font_unique_name_lookup/font_unique_name_lookup_service.cc b/content/browser/font_unique_name_lookup/font_unique_name_lookup_service.cc
+index 40854d5283f6f..0bdb9831beb04 100644
+--- a/content/browser/font_unique_name_lookup/font_unique_name_lookup_service.cc
++++ b/content/browser/font_unique_name_lookup/font_unique_name_lookup_service.cc
+@@ -19,6 +19,7 @@ namespace content {
+ 
+ FontUniqueNameLookupService::FontUniqueNameLookupService()
+     : font_unique_name_lookup_(::content::FontUniqueNameLookup::GetInstance()) {
++  DCHECK(base::FeatureList::IsEnabled(features::kFontSrcLocalMatching));
+ }
+ 
+ FontUniqueNameLookupService::~FontUniqueNameLookupService() {}
+diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+index 6b59bf2072465..5d1ccb1a505eb 100644
+--- a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
++++ b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+@@ -31,6 +31,7 @@
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "content/browser/renderer_host/dwrite_font_file_util_win.h"
++#include "content/common/features.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "third_party/blink/public/common/font_unique_name_lookup/font_unique_name_table.pb.h"
+@@ -486,6 +487,7 @@ void DWriteFontProxyImpl::MatchUniqueFont(
+   base::UmaHistogramEnumeration("Chrome.DWriteFontProxy.InvokedIPC",
+                                 DWriteFontProxyIPC::kMatchUniqueFont);
+ 
++  DCHECK(base::FeatureList::IsEnabled(features::kFontSrcLocalMatching));
+   callback = mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
+                                                          base::File(), 0);
+   InitializeDirectWrite();
+diff --git a/content/child/runtime_features.cc b/content/child/runtime_features.cc
+index 73d5f4a2260ed..9639506c9e6a3 100644
+--- a/content/child/runtime_features.cc
++++ b/content/child/runtime_features.cc
+@@ -274,6 +274,7 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
+           {"FencedFramesLocalUnpartitionedDataAccess",
+            blink::features::kFencedFramesLocalUnpartitionedDataAccess},
+ 
++          {"FontSrcLocalMatching", features::kFontSrcLocalMatching},
+ #if BUILDFLAG(IS_WIN)
+           {"FontDataServiceForCSSLocalFonts",
+            features::kFontDataServiceForCSSLocalFonts},
+diff --git a/content/common/features.cc b/content/common/features.cc
+index 82b225fb6eac8..c1920144a3de0 100644
+--- a/content/common/features.cc
++++ b/content/common/features.cc
+@@ -377,6 +377,11 @@ bool IsFontDataServiceEnabled() {
+ }
+ #endif
+ 
++// Enables fixes for matching src: local() for web fonts correctly against full
++// font name or postscript name. Rolling out behind a flag, as enabling this
++// enables a font indexer on Android which we need to test in the field first.
++BASE_FEATURE(kFontSrcLocalMatching, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Whether to use the Frame Routing Cache to avoid synchronous IPCs from the
+ // renderer side for iframe creation.
+ BASE_FEATURE(kFrameRoutingCache, base::FEATURE_ENABLED_BY_DEFAULT);
+diff --git a/content/common/features.h b/content/common/features.h
+index 762ca930c6f12..82defce8932a2 100644
+--- a/content/common/features.h
++++ b/content/common/features.h
+@@ -144,6 +144,7 @@ CONTENT_EXPORT BASE_DECLARE_FEATURE_PARAM(FontDataServiceTypefaceType,
+ bool IsFontDataServiceEnabled();
+ #endif
+ 
++CONTENT_EXPORT BASE_DECLARE_FEATURE(kFontSrcLocalMatching);
+ CONTENT_EXPORT BASE_DECLARE_FEATURE(kFrameRoutingCache);
+ CONTENT_EXPORT extern const base::FeatureParam<int>
+     kFrameRoutingCacheResponseSize;
+diff --git a/third_party/blink/renderer/core/inspector/inspector_css_agent_test.cc b/third_party/blink/renderer/core/inspector/inspector_css_agent_test.cc
+index 34071a5e94377..50e9cac5d6691 100644
+--- a/third_party/blink/renderer/core/inspector/inspector_css_agent_test.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_css_agent_test.cc
+@@ -681,11 +681,11 @@ TEST_F(InspectorCSSAgentTest, GetFontFaceRule) {
+   GetDocument().body()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
+     <style>
+       @font-face {
+-        font-family: ExampleFontForTest;
+-        src: url(//nonexistent.ttf);
++        font-family: Bixa;
++        src: local(Bixa);
+       }
+       #e {
+-        font-family: ExampleFontForTest;
++        font-family: Bixa;
+       }
+     </style>
+     <div id=e></div>
+@@ -702,19 +702,19 @@ TEST_F(InspectorCSSAgentTest, GetFontFaceRule) {
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(0)->getName(),
+             "font-family");
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(0)->getValue(),
+-            "ExampleFontForTest");
++            "Bixa");
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(1)->getName(),
+             "src");
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(1)->getValue(),
+-            "url(//nonexistent.ttf)");
++            "local(Bixa)");
+ }
+ 
+ TEST_F(InspectorCSSAgentTest, GetFontFaceRuleNoMatch) {
+   GetDocument().body()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
+     <style>
+       @font-face {
+-        font-family: ExampleFontForTest;
+-        src: url(//nonexistent.ttf);
++        font-family: Bixa;
++        src: local(Bixa);
+       }
+       #e {
+         font-family: Papyrus;
+@@ -732,19 +732,19 @@ TEST_F(InspectorCSSAgentTest, GetFontFaceRuleFromPseudoElement) {
+   GetDocument().body()->SetHTMLUnsafeWithoutTrustedTypes(R"HTML(
+     <style>
+       @font-face {
+-        font-family: ExampleFontForTest;
+-        src: url(//nonexistent.ttf);
++        font-family: Bixa;
++        src: local(Bixa);
+       }
+       #e {
+         font-family: Papyrus;
+       }
+       #e::before {
+         content: "before";
+-        font-family: ExampleFontForTest;
++        font-family: Bixa;
+       }
+       #e::after {
+         content: "after";
+-        font-family: ExampleFontForTest;
++        font-family: Bixa;
+       }
+     </style>
+     <div id=e></div>
+@@ -762,11 +762,11 @@ TEST_F(InspectorCSSAgentTest, GetFontFaceRuleFromPseudoElement) {
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(0)->getName(),
+             "font-family");
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(0)->getValue(),
+-            "ExampleFontForTest");
++            "Bixa");
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(1)->getName(),
+             "src");
+   EXPECT_EQ(rules->at(0)->getStyle()->getCssProperties()->at(1)->getValue(),
+-            "url(//nonexistent.ttf)");
++            "local(Bixa)");
+ }
+ 
+ TEST_F(InspectorCSSAgentTest, GetFontPaletteValuesRule) {
+diff --git a/third_party/blink/renderer/core/layout/layout_text_test.cc b/third_party/blink/renderer/core/layout/layout_text_test.cc
+index b7fe30cadcd57..2bc97e4bff21d 100644
+--- a/third_party/blink/renderer/core/layout/layout_text_test.cc
++++ b/third_party/blink/renderer/core/layout/layout_text_test.cc
+@@ -184,17 +184,10 @@ TEST_F(LayoutTextTest, PrewarmFamily) {
+ TEST_F(LayoutTextTest, PrewarmFontFace) {
+   test::ScopedTestFontPrewarmer prewarmer;
+   SetBodyInnerHTML(R"HTML(
+-    <!--
+-      This font was produced by subsetting <roboto regular> to include only the
+-      .notdef glyph (GID 0) and 'A' (GID 1, U+0041). The following command was
+-      used on the source font:
+-      pyftsubset <roboto regular> --unicodes="U+0041" --no-hinting --layout-features='' \
+-        --name-IDs='' --drop-tables+=GPOS,GSUB,gasp,GDEF,name,post
+-    -->
+     <style>
+     @font-face {
+       font-family: testfont;
+-      src: url(data:font/ttf;base64,AAEAAAAIAIAAAwAAT1MvMnKqYewAAAFQAAAAYGNtYXAADACUAAABsAAAADRnbHlm9aiJLAAAAIwAAAA4aGVhZPxq0noAAADsAAAANmhoZWEKugWiAAABLAAAACRobXR4CMQAgAAAASQAAAAIbG9jYQAcAAAAAADkAAAABm1heHAAJADlAAAAxAAAACAAAgAcAAAFHQWwAAcACgAAASEDIwEzASMBIQMDzf2eicYCLKgCLcX9TQHv+AF8/oQFsPpQAhoCqQABAAAAAgCPABYAVAAFAAEAAAAAAAAAAAAAAAAABgABAAAAAAAcAAAAAQAAAAIjEpNb+gZfDzz1ABkIAAAAAADE8BEuAAAAANUBUvT6G/3VCTAIcwAAAAkAAgAAAAAAAAOMAGQFOAAcAAEAAAds/gwAAAlJ+hv+SgkwAAEAAAAAAAAAAAAAAAAAAAACAAMEhgGQAAUAAAWaBTMAAAEfBZoFMwAAA9EAZgIAAAACAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAEdPT0cAQABBAEEGAP4AAGYHmgIAAAAAAQAAAAAEOgWwACAAIAADAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAABB//8AAABB////wAABAAAAAA==);
++      src: local(Arial);
+     }
+     #container { font-family: testfont; }
+     </style>
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache_test.cc b/third_party/blink/renderer/platform/fonts/font_cache_test.cc
+index c482b0185022b..65ef5185016b2 100644
+--- a/third_party/blink/renderer/platform/fonts/font_cache_test.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache_test.cc
+@@ -243,15 +243,7 @@ TEST_F(FontCacheTest, firstAvailableOrFirst) {
+             FontCache::FirstAvailableOrFirst(", not exist, not exist"));
+ }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || \
+-    BUILDFLAG(IS_ANDROID)
+-// local() font matching requires a Mojo connection which is not available in
+-// unit tests.
+-#define MAYBE_FontUniqueNameMatchAvailable DISABLED_FontUniqueNameMatchAvailable
+-#else
+-#define MAYBE_FontUniqueNameMatchAvailable FontUniqueNameMatchAvailable
+-#endif
+-TEST_F(FontCacheTest, MAYBE_FontUniqueNameMatchAvailable) {
++TEST_F(FontCacheTest, FontUniqueNameMatchAvailable) {
+   FontCache& font_cache = FontCache::Get();
+ 
+   FontDescription font_description;
+diff --git a/third_party/blink/renderer/platform/fonts/plain_text_node_test.cc b/third_party/blink/renderer/platform/fonts/plain_text_node_test.cc
+index 7ae5191e16625..42457d794b7ac 100644
+--- a/third_party/blink/renderer/platform/fonts/plain_text_node_test.cc
++++ b/third_party/blink/renderer/platform/fonts/plain_text_node_test.cc
+@@ -4,11 +4,8 @@
+ 
+ #include "third_party/blink/renderer/platform/fonts/plain_text_node.h"
+ 
+-#include "base/test/scoped_feature_list.h"
+-#include "build/build_config.h"
+ #include "skia/ext/font_utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+-#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/platform/fonts/font.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/shape_result_test_info.h"
+@@ -49,15 +46,7 @@ class PlainTextNodeTest : public testing::Test {
+   static constexpr bool kNormalizeSpace = true;
+   static constexpr bool kSupportsBidi = true;
+ 
+-  void SetUp() override {
+-    skia::InitializeFontRendering();
+-#if BUILDFLAG(IS_ANDROID)
+-    feature_list_.InitAndDisableFeature(features::kGMSCoreEmoji);
+-#endif
+-  }
+-
+- private:
+-  base::test::ScopedFeatureList feature_list_;
++  void SetUp() override { skia::InitializeFontRendering(); }
+ };
+ 
+ TEST_F(PlainTextNodeTest, NormalizeSpacesAndMaybeBidiNoConversion) {
+diff --git a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+index f9f6d8bca13b2..4b4be6a45deac 100644
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -55,6 +55,7 @@
+ #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/fonts/skia/sktypeface_factory.h"
+ #include "third_party/blink/renderer/platform/language.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+@@ -324,8 +325,9 @@ const FontPlatformData* FontCache::CreateFontPlatformData(
+       (creation_params.CreationType() == FontFaceCreationType::kFamily &&
+        creation_params.Family() == kNotoColorEmojiCompat);
+ #endif
+-  if (alternate_name == AlternateFontName::kLocalUniqueFace ||
+-      noto_color_emoji_from_gmscore) {
++  if (RuntimeEnabledFeatures::FontSrcLocalMatchingEnabled() &&
++      (alternate_name == AlternateFontName::kLocalUniqueFace ||
++       noto_color_emoji_from_gmscore)) {
+     typeface = CreateTypefaceFromUniqueName(creation_params);
+   } else {
+     typeface = CreateTypeface(font_description, creation_params, name);
+diff --git a/third_party/blink/renderer/platform/fonts/win/font_cache_skia_win.cc b/third_party/blink/renderer/platform/fonts/win/font_cache_skia_win.cc
+index 6a032172fff01..ef578c464327a 100644
+--- a/third_party/blink/renderer/platform/fonts/win/font_cache_skia_win.cc
++++ b/third_party/blink/renderer/platform/fonts/win/font_cache_skia_win.cc
+@@ -414,7 +414,8 @@ const FontPlatformData* FontCache::CreateFontPlatformData(
+ 
+   std::string name;
+ 
+-  if (alternate_font_name == AlternateFontName::kLocalUniqueFace) {
++  if (alternate_font_name == AlternateFontName::kLocalUniqueFace &&
++      RuntimeEnabledFeatures::FontSrcLocalMatchingEnabled()) {
+     typeface = CreateTypefaceFromUniqueName(creation_params);
+ 
+     // We do not need to try any heuristic around the font name, as below, for
+diff --git a/third_party/blink/renderer/platform/fonts/win/font_unique_name_lookup_win.cc b/third_party/blink/renderer/platform/fonts/win/font_unique_name_lookup_win.cc
+index b669f8fe2bada..e207d934334cb 100644
+--- a/third_party/blink/renderer/platform/fonts/win/font_unique_name_lookup_win.cc
++++ b/third_party/blink/renderer/platform/fonts/win/font_unique_name_lookup_win.cc
+@@ -19,6 +19,7 @@
+ #include "third_party/blink/public/mojom/dwrite_font_proxy/dwrite_font_proxy.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkFontMgr.h"
+ #include "third_party/skia/include/core/SkStream.h"
+@@ -73,7 +74,10 @@ bool FontUniqueNameLookupWin::IsFontUniqueNameLookupReadyForSyncLookup() {
+   if (RuntimeEnabledFeatures::FontDataServiceForCSSLocalFontsEnabled()) {
+     EnsureFontDataServiceConnected();
+   } else {
+-    EnsureServiceConnected();
++    if (RuntimeEnabledFeatures::FontSrcLocalMatchingEnabled()) {
++      EnsureServiceConnected();
++    }
++
+   }
+ 
+   return true;
+diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+index 64ded0929384b..e55e6f75e0a16 100644
+--- a/third_party/blink/renderer/platform/runtime_enabled_features.json5
++++ b/third_party/blink/renderer/platform/runtime_enabled_features.json5
+@@ -3606,6 +3606,12 @@
+       name: "FontSinglePassTextIntercepts",
+       status: "stable",
+     },
++    {
++      name: "FontSrcLocalMatching",
++      base_feature: "none",
++      // No status, as the web platform runtime enabled feature is controlled by
++      // a Chromium level feature.
++    },
+     {
+       // crbug.com/325826179
+       name: "FontUniqueNameTypefaceCache",
+diff --git a/tools/metrics/histograms/enums.xml b/tools/metrics/histograms/enums.xml
+index 99627ddcb0f2f..6c8671e0697d1 100644
+--- a/tools/metrics/histograms/enums.xml
++++ b/tools/metrics/histograms/enums.xml
+@@ -12415,6 +12415,7 @@ from previous Chrome versions.
+   <int value="-778047974" label="CrostiniUseBusterImage:disabled"/>
+   <int value="-777973127" label="EnableIPH:enabled"/>
+   <int value="-777568290" label="FilesTransferDetails:disabled"/>
++  <int value="-777126951" label="FontSrcLocalMatching:enabled"/>
+   <int value="-776686417" label="SiteExplorationUi:disabled"/>
+   <int value="-776598844" label="AIRewriterAPI:disabled"/>
+   <int value="-776470025" label="ContextualTasksUpdatedEntryPoints:enabled"/>
+@@ -21420,6 +21421,7 @@ from previous Chrome versions.
+   <int value="1870187746" label="TabStripTransitionInDesktopWindow:enabled"/>
+   <int value="1870858634" label="SymphoniaDemuxing:disabled"/>
+   <int value="1870973833" label="AssistantEnableStereoAudioInput:enabled"/>
++  <int value="1871938175" label="FontSrcLocalMatching:disabled"/>
+   <int value="1872034472" label="TabletTabStripAnimation:enabled"/>
+   <int value="1872185826" label="LocationHardReload:enabled"/>
+   <int value="1872394121"
